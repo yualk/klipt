@@ -156,17 +156,18 @@ pub(crate) fn waveform_args(input: &str) -> Vec<String> {
 /// bucket. Read FFmpeg's bytes directly instead of allocating a PCM copy.
 pub(crate) fn peaks(pcm: &[u8], buckets: usize) -> Vec<f32> {
     let mut out = vec![0f32; buckets];
-    let n = pcm.len() / 2;
+    let (samples, _) = pcm.as_chunks::<2>();
+    let n = samples.len();
     if n == 0 {
         return out;
     }
     for (i, bucket) in out.iter_mut().enumerate() {
         let start = i * n / buckets;
         let end = ((i + 1) * n / buckets).max(start + 1);
-        let sum_sq: u64 = pcm[2 * start..2 * end]
-            .chunks_exact(2)
-            .map(|pair| {
-                let sample = i32::from(i16::from_le_bytes([pair[0], pair[1]]));
+        let sum_sq: u64 = samples[start..end]
+            .iter()
+            .map(|&sample| {
+                let sample = i32::from(i16::from_le_bytes(sample));
                 (sample * sample) as u64
             })
             .sum();
