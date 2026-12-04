@@ -1,23 +1,26 @@
 # <img src="static/klipt-icon.svg" alt="" width="36" height="36" align="absmiddle" />&nbsp; Klipt
 
-A Windows desktop app for trimming a moment from a game recording without
-re-encoding. Use Compress, Crop, GIF/WebP or Audio only when you need a different
-size or format.
+Klipt is a fast, lightweight Windows app for trimming game recordings. Lossless
+Trim copies video and audio without re-encoding. Klipt uses the system webview
+and renders only a small part of the clip library at a time to keep resource
+use down while you browse and preview clips.
+
+For a different size or format, use Compress, Crop, GIF/WebP, or Audio only.
 
 ![Klipt previewing an Elden Ring clip](docs/media/klipt-trim.gif)
 
 ## Features
 
 ### Export modes
-- **Trim (lossless)** — stream-copy the selected Region, no re-encode.
-- **Compress** — re-encode to a target **file size** (MB, two-pass) or a **quality
+- **Trim (lossless)** – stream-copy the selected Region, no re-encode.
+- **Compress** – re-encode to a target **file size** (MB, two-pass) or a **quality
   preset** (480p / 720p / 1080p / source). NVENC GPU encode with libx264 fallback,
   and a live progress bar streamed from FFmpeg.
-- **Crop** — drag a rectangle over the preview to keep just that area of the frame
+- **Crop** – drag a rectangle over the preview to keep just that area of the frame
   (re-encodes via the Compress path; crop is applied before scaling).
-- **GIF / WebP** — animated export of the Region: palette-optimised GIF or
+- **GIF / WebP** – animated export of the Region: palette-optimised GIF or
   true-colour animated WebP, with configurable fps and width.
-- **Audio only** — extract the Region's audio as **M4A** (AAC stream-copy, lossless
+- **Audio only** – extract the Region's audio as **M4A** (AAC stream-copy, lossless
   and instant for ShadowPlay sources) or **MP3** (re-encoded via libmp3lame).
 - Keep-or-drop the audio track on any video export.
 
@@ -57,8 +60,8 @@ size or format.
 
 Prerequisites: **Node**, **Rust** (`stable-x86_64-pc-windows-msvc`) + **VS C++ Build
 Tools**, and **LLVM** (for `libclang`, used by bindgen to bind the in-process libav
-decode path — install with `winget install LLVM.LLVM`; the default `C:\Program
-Files\LLVM` is picked up automatically). FFmpeg is NOT required on PATH — the scripts
+decode path – install with `winget install LLVM.LLVM`; the default `C:\Program
+Files\LLVM` is picked up automatically). FFmpeg is NOT required on PATH – the scripts
 below download the pinned builds automatically.
 
 ```sh
@@ -68,8 +71,8 @@ powershell -ExecutionPolicy Bypass -File scripts/fetch-libav.ps1    # pinned LGP
 npm run tauri dev
 ```
 
-On Linux, use the shell counterparts (plus the usual Tauri v2 system packages —
-webkit2gtk 4.1, gtk3, etc. — and `clang`/`libclang` for bindgen; export
+On Linux, use the shell counterparts (plus the usual Tauri v2 system packages –
+webkit2gtk 4.1, gtk3, etc. – and `clang`/`libclang` for bindgen; export
 `LIBCLANG_PATH="$(llvm-config --libdir)"` before building):
 
 ```sh
