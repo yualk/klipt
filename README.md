@@ -4,6 +4,8 @@ A Windows desktop app for trimming a moment from a game recording without
 re-encoding. Use Compress, Crop, GIF/WebP or Audio only when you need a different
 size or format.
 
+![Klipt previewing an Elden Ring clip](docs/media/klipt-trim.gif)
+
 ## Features
 
 ### Export modes
@@ -26,7 +28,7 @@ size or format.
 - Loop playback, scoped to the Region or the whole clip.
 - Frame-stepping with a frame readout.
 - Audio **waveform** overlay and a **filmstrip** you can hover-scrub for precise cuts.
-- Preview volume control (does not affect exported audio).
+- Scroll over the preview to adjust playback volume without changing exported audio.
 
 ### Library
 - Recent-clips grid from your watched folder, virtualised so it stays fast on large

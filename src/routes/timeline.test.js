@@ -17,16 +17,20 @@ vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({}) }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: async () => "C:/clips/clip.mp4" }));
 
 beforeEach(() => {
+  localStorage.removeItem("klipt:volume");
   vi.stubGlobal("ResizeObserver", class {
     observe() {}
     unobserve() {}
     disconnect() {}
   });
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  localStorage.removeItem("klipt:volume");
+  vi.unstubAllGlobals();
+});
 
 async function openClip() {
-  const { container } = render(Editor);
+  const { container, unmount } = render(Editor);
   await fireEvent.click(screen.getByRole("button", { name: "Open file" }));
   const track = await screen.findByRole("slider", { name: "Trim timeline" });
   vi.spyOn(track, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 600, 40));
@@ -35,7 +39,7 @@ async function openClip() {
   const region = track.querySelector(".region");
   const video = container.querySelector("video");
   if (!region || !video) throw new Error("Expected a video preview and its Region");
-  return { track, start, end, region, video };
+  return { track, start, end, region, video, unmount };
 }
 
 /** @param {Element} target @param {"down" | "move" | "up"} phase @param {number} clientX */
@@ -81,4 +85,34 @@ it("sweeps a new Region even when media metadata gives a slightly longer duratio
   expect(time(start)).toBeCloseTo(15.005, 4);
   expect(time(end)).toBeCloseTo(30.01, 4);
   expect(video.currentTime).toBe(time(start));
+});
+
+it("adjusts, clamps and remembers preview volume when wheeling over the Clip", async () => {
+  const { video, unmount } = await openClip();
+  const slider = screen.getByRole("slider", { name: "Preview volume" });
+  expect(await fireEvent.wheel(video, { deltaY: 100 })).toBe(false);
+  expect(video.volume).toBeCloseTo(0.96);
+  expect(slider).toHaveValue("0.96");
+
+  await fireEvent.wheel(video, { deltaY: 3000 });
+  expect(video.volume).toBe(0);
+  expect(video.muted).toBe(true);
+  await fireEvent.wheel(video, { deltaMode: WheelEvent.DOM_DELTA_LINE, deltaY: -3 });
+  expect(video.volume).toBeCloseTo(0.04);
+  expect(video.muted).toBe(false);
+
+  unmount();
+  const reopened = await openClip();
+  expect(reopened.video.volume).toBeCloseTo(0.04);
+  await fireEvent.wheel(reopened.video, { deltaMode: WheelEvent.DOM_DELTA_PAGE, deltaY: -30 });
+  expect(reopened.video.volume).toBe(1);
+});
+
+it("leaves Timeline scrolling, horizontal gestures, and zoom gestures alone", async () => {
+  const { track, video } = await openClip();
+  expect(await fireEvent.wheel(track, { deltaY: 100 })).toBe(true);
+  expect(await fireEvent.wheel(video, { deltaX: 100, deltaY: 10 })).toBe(true);
+  expect(await fireEvent.wheel(video, { ctrlKey: true, deltaY: 100 })).toBe(true);
+  expect(await fireEvent.wheel(video, { shiftKey: true, deltaY: 100 })).toBe(true);
+  expect(video.volume).toBe(1);
 });

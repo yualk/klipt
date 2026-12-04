@@ -12,7 +12,7 @@
 
 <div class="titlebar" data-tauri-drag-region>
   <div class="tb-brand" data-tauri-drag-region>
-    <span class="mark">K</span><span class="word">klipt</span>
+    <img class="mark" src="/klipt-icon.svg" alt="" width="16" height="16" /><span class="word">klipt</span>
   </div>
   <div class="tb-drag" data-tauri-drag-region></div>
   <div class="tb-controls">
@@ -31,7 +31,7 @@
 <style>
   .titlebar { height: 28px; flex: 0 0 28px; display: flex; align-items: center; padding-left: 12px; background: var(--bg); border-bottom: 1px solid var(--border); }
   .tb-brand { display: flex; align-items: center; gap: 7px; }
-  .mark { width: 15px; height: 15px; display: grid; place-items: center; background: linear-gradient(180deg, #161618, #0a0a0c); color: var(--accent); border: 1px solid rgba(255,255,255,0.09); border-radius: var(--r-xs); font-weight: 800; font-size: 10px; font-family: var(--display); }
+  .mark { pointer-events: none; }
   .word { font-family: var(--display); font-weight: 600; letter-spacing: 0.01em; font-size: 12px; }
   .tb-drag { flex: 1; height: 100%; }
   .tb-controls { display: flex; height: 100%; }

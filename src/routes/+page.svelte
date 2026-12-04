@@ -5,6 +5,7 @@
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { onMount } from "svelte";
+  import { on } from "svelte/events";
   import Dropdown from "$lib/Dropdown.svelte";
   import Titlebar from "$lib/Titlebar.svelte";
   import { resolve as resolveKey } from "$lib/keymap.js";
@@ -574,6 +575,26 @@
   function onVolInput() {
     if (volume > 0) muted = false;
     lsSet("volume", String(volume));
+  }
+  /** @param {HTMLElement} node */
+  function adjustVolumeOnWheel(node) {
+    const destroy = on(node, "wheel", (event) => {
+      const { deltaMode, deltaX, deltaY, ctrlKey, shiftKey } = event;
+      if (ctrlKey || shiftKey || Math.abs(deltaY) <= Math.abs(deltaX)) return;
+      event.preventDefault();
+
+      // Scale by distance so precision touchpads don't change volume per event.
+      let notches = deltaY / 100;
+      if (deltaMode === WheelEvent.DOM_DELTA_LINE) notches = deltaY / 3;
+      if (deltaMode === WheelEvent.DOM_DELTA_PAGE) notches = deltaY;
+      const nextVolume = Math.max(0, Math.min(1, volume - notches * 0.04));
+      if (nextVolume !== volume || (muted && nextVolume > 0)) {
+        volume = nextVolume;
+        onVolInput();
+      }
+      revealUI();
+    }, { passive: false });
+    return { destroy };
   }
 
   // --- localStorage view-prefs (namespaced + swallow-on-failure) --------
@@ -1793,7 +1814,7 @@
     {:else}
       <!-- ============ EDITOR ============ -->
       <section class="editor" class:uihidden={!uiVisible} onpointermove={revealUI} onpointerleave={onEditorLeave}>
-        <div class="stage">
+        <div class="stage" use:adjustVolumeOnWheel>
           <!-- svelte-ignore a11y_media_has_caption -->
           <video
             bind:this={videoEl}
