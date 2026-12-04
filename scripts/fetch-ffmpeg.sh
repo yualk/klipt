@@ -12,18 +12,13 @@ mkdir -p "$dest"
 triple="$(rustc --print host-tuple | tr -d '[:space:]')"
 echo "Target triple: $triple"
 
-# Pinned BtbN autobuild: FFmpeg 8.1.2, linux64, GPL, static binaries — the same
-# autobuild tag as fetch-libav.sh / fetch-libav.ps1, and the same 8.1.x major
-# line as the Windows sidecar (Gyan 8.1.1 essentials).
-# Encoders included: h264_nvenc, libx264 (GPL), aac, hevc_nvenc, av1_nvenc, libx265.
-# NOTE: BtbN prunes old autobuild releases over time. If this URL 404s, pick a
-# newer autobuild that still carries an n8.1.x linux64 GPL asset, re-run, and
-# update the URL + sha256 below with the printed hash.
-url="https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-06-28-13-24/ffmpeg-n8.1.2-linux64-gpl-8.1.tar.xz"
-sha256="1db4ef08de1bc61493a86905a89f6e05d6aa8a4608425d54273127db85dfe798"
+# Use the same retained BtbN month-end build as fetch-libav.sh.
+# Encoders include h264_nvenc, libx264, aac, hevc_nvenc, av1_nvenc, and libx265.
+url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-8.1.tar.xz"
+sha256="3bd3f0fbc19de29dc1ab395ca8539cd4f202d6a95be6a7ff7a8e2ddb966f92da"
 tarball="${TMPDIR:-/tmp}/klipt-ffmpeg.tar.xz"
 
-echo "Downloading ffmpeg n8.1.2 linux64 GPL..."
+echo "Downloading FFmpeg (8.1 branch, linux64 GPL)..."
 curl -fsSL -o "$tarball" "$url"
 
 got="$(sha256sum "$tarball" | cut -d' ' -f1)"

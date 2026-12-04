@@ -17,15 +17,9 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Pinned BtbN autobuild: FFmpeg 8.1.2, linux64, LGPL, shared — the same
-# autobuild tag as the win64 asset pinned in fetch-libav.ps1. Lib majors:
-# avutil-60 / avcodec-62 / avformat-62 / swscale-9 (matches ffmpeg-the-third
-# 5.x, and the same major line as the GPL sidecar).
-# NOTE: BtbN prunes old autobuild releases over time. If this URL 404s, pick a
-# newer autobuild that still carries the n8.1.x linux64 LGPL shared asset,
-# re-run, and update the URL + sha256 below with the printed hash.
-url="https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-06-28-13-24/ffmpeg-n8.1.2-linux64-lgpl-shared-8.1.tar.xz"
-sha256="671bbd185a8f67b8f05f046ca8a057acfcd5ff2fa2b037b2acd1541e20a31822"
+# Use the same retained BtbN month-end build as fetch-libav.ps1.
+url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-shared-8.1.tar.xz"
+sha256="179ac9ed630bb93420b17fd21a4c790cf32e10e6a171ea40decff096d103f727"
 tarball="${TMPDIR:-/tmp}/klipt-libav.tar.xz"
 
 # The decode-only runtime closure: avformat/avcodec/avutil/swscale + swresample
@@ -33,7 +27,7 @@ tarball="${TMPDIR:-/tmp}/klipt-libav.tar.xz"
 # Soname (`.so.N`) names — what the linked binary actually requests at load.
 runtime_libs=(libavformat.so.62 libavcodec.so.62 libavutil.so.60 libswscale.so.9 libswresample.so.6)
 
-echo "Downloading LGPL shared FFmpeg 8.1.2 (libav*)..."
+echo "Downloading LGPL shared FFmpeg (8.1 branch, libav*)..."
 curl -fsSL -o "$tarball" "$url"
 
 got="$(sha256sum "$tarball" | cut -d' ' -f1)"

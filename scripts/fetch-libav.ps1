@@ -14,21 +14,17 @@ $ErrorActionPreference = "Stop"
 
 $root = Split-Path $PSScriptRoot -Parent
 
-# Pinned BtbN autobuild: FFmpeg 8.1.2, win64, LGPL, shared. Lib majors:
-# avutil-60 / avcodec-62 / avformat-62 / swscale-9 (matches ffmpeg-the-third 5.x,
-# and the same major line as the 8.1.1 GPL sidecar).
-# NOTE: BtbN prunes old autobuild releases over time. If this URL 404s, pick a
-# newer autobuild that still carries the n8.1.x LGPL shared asset, re-run, and
-# update the URL + sha256 below with the printed hash.
-$url    = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-06-28-13-24/ffmpeg-n8.1.2-win64-lgpl-shared-8.1.zip"
-$sha256 = "66D8BE9787C5ADB1E3532E96EDF1DC8605AFD1AD2D5113DFABD3547FF2096BA5"
+# Pin a BtbN month-end build: upstream keeps it for two years, unlike daily builds.
+# LGPL shared FFmpeg 8.1 branch; matches the libav ABI used by ffmpeg-the-third 5.x.
+$url    = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-win64-lgpl-shared-8.1.zip"
+$sha256 = "EE25BBE9F737686B2184FF119CADA3F3DB3371E73D9A5839C63FEAEE84537D4E"
 $zip    = Join-Path $env:TEMP "klipt-libav.zip"
 
 # The decode-only runtime closure: avformat/avcodec/avutil/swscale + swresample
 # (avcodec/avformat pull it in). avfilter/avdevice are NOT needed and dropped.
 $runtimeDlls = @("avformat-62.dll", "avcodec-62.dll", "avutil-60.dll", "swscale-9.dll", "swresample-6.dll")
 
-Write-Host "Downloading LGPL shared FFmpeg 8.1.2 (libav*)..."
+Write-Host "Downloading LGPL shared FFmpeg (8.1 branch, libav*)..."
 Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
 
 $got = (Get-FileHash $zip -Algorithm SHA256).Hash
