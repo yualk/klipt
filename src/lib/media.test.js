@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mediaKind, isMediaFile, kindBadge, MEDIA_EXTS, ANIM_EXTS, AUDIO_EXTS } from "./media.js";
-import { VIDEO_EXTS } from "./video.js";
+import { mediaKind, isMediaFile, kindBadge, MEDIA_EXTS, VIDEO_EXTS, ANIM_EXTS, AUDIO_EXTS } from "./media.js";
 
 describe("mediaKind", () => {
   it("classifies videos, animated images, and audio", () => {
@@ -12,8 +11,14 @@ describe("mediaKind", () => {
     expect(mediaKind("C:/out/song.MP3")).toBe("audio");
   });
 
+  it("recognizes every supported video extension regardless of case", () => {
+    for (const ext of VIDEO_EXTS) expect(mediaKind(`Clip.${ext.toUpperCase()}`)).toBe("video");
+  });
+
   it("returns null for non-media and pathological paths", () => {
     expect(mediaKind("notes.txt")).toBe(null);
+    expect(mediaKind("clip.mp4.txt")).toBe(null);
+    expect(mediaKind("mp4")).toBe(null);
     expect(mediaKind("no_extension")).toBe(null);
     expect(mediaKind("")).toBe(null);
     expect(mediaKind("ends.with.dot.")).toBe(null);

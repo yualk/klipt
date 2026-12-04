@@ -1,8 +1,8 @@
 # Lossless stream-copy as the default trim
 
-Klipt trims by stream-copying (`ffmpeg -c copy`) rather than re-encoding. This is
-near-instant, loses zero quality, and keeps output tiny relative to duration — matching
-the "fast and lightweight" goal for big 4K ShadowPlay clips.
+Klipt trims by copying encoded packets rather than re-encoding. Compatible MP4s
+use linked libav; other inputs use the bundled FFmpeg `-c copy` path. Both retain
+the original quality and avoid the cost of an encode.
 
 The accepted cost: cuts can only land on **keyframes** (every ~1–5s), so in/out points
 snap to the nearest keyframe instead of an exact frame. For trimming a clip down to "the

@@ -18,6 +18,11 @@ function evenDown(n) {
   return n - (n % 2);
 }
 
+/** @param {number} v @param {number} max */
+function clamp(v, max) {
+  return Math.max(0, Math.min(v, max));
+}
+
 /**
  * Map a screen point to source pixels using the rendered video box `rect`
  * (videoEl.getBoundingClientRect()) and the Clip's source dimensions. The result
@@ -32,8 +37,6 @@ function evenDown(n) {
 export function screenToSource(clientX, clientY, rect, vidW, vidH) {
   const fx = rect.width > 0 ? (clientX - rect.left) / rect.width : 0;
   const fy = rect.height > 0 ? (clientY - rect.top) / rect.height : 0;
-  /** @param {number} v @param {number} max */
-  const clamp = (v, max) => Math.max(0, Math.min(v, max));
   return { sx: clamp(fx * vidW, vidW), sy: clamp(fy * vidH, vidH) };
 }
 
@@ -47,14 +50,10 @@ export function screenToSource(clientX, clientY, rect, vidW, vidH) {
  * @returns {CropRect | null}
  */
 export function normalizeCrop(x0, y0, x1, y1, vidW, vidH, minSize = 16) {
-  /** @param {number} v */
-  const cx = (v) => Math.max(0, Math.min(v, vidW));
-  /** @param {number} v */
-  const cy = (v) => Math.max(0, Math.min(v, vidH));
-  const left = evenDown(cx(Math.min(x0, x1)));
-  const top = evenDown(cy(Math.min(y0, y1)));
-  const w = evenDown(cx(Math.max(x0, x1)) - left);
-  const h = evenDown(cy(Math.max(y0, y1)) - top);
+  const left = evenDown(clamp(Math.min(x0, x1), vidW));
+  const top = evenDown(clamp(Math.min(y0, y1), vidH));
+  const w = evenDown(clamp(Math.max(x0, x1), vidW) - left);
+  const h = evenDown(clamp(Math.max(y0, y1), vidH) - top);
   if (w < minSize || h < minSize) return null;
   return { x: left, y: top, w, h };
 }
@@ -68,8 +67,8 @@ export function normalizeCrop(x0, y0, x1, y1, vidW, vidH, minSize = 16) {
  * @returns {CropRect}
  */
 export function moveCrop(rect, dx, dy, vidW, vidH) {
-  const x = evenDown(Math.max(0, Math.min(rect.x + dx, vidW - rect.w)));
-  const y = evenDown(Math.max(0, Math.min(rect.y + dy, vidH - rect.h)));
+  const x = evenDown(clamp(rect.x + dx, vidW - rect.w));
+  const y = evenDown(clamp(rect.y + dy, vidH - rect.h));
   return { x, y, w: rect.w, h: rect.h };
 }
 
@@ -83,17 +82,15 @@ export function moveCrop(rect, dx, dy, vidW, vidH) {
  * @returns {CropRect}
  */
 export function resizeCrop(rect, handle, sx, sy, vidW, vidH, minSize = 16) {
-  const cx = (/** @type {number} */ v) => Math.max(0, Math.min(v, vidW));
-  const cy = (/** @type {number} */ v) => Math.max(0, Math.min(v, vidH));
   const min = evenDown(minSize);
   let l = rect.x;
   let t = rect.y;
   let r = rect.x + rect.w;
   let b = rect.y + rect.h;
-  if (handle.includes("w")) l = Math.min(cx(sx), r - min);
-  if (handle.includes("e")) r = Math.max(cx(sx), l + min);
-  if (handle.includes("n")) t = Math.min(cy(sy), b - min);
-  if (handle.includes("s")) b = Math.max(cy(sy), t + min);
+  if (handle.includes("w")) l = Math.min(clamp(sx, vidW), r - min);
+  if (handle.includes("e")) r = Math.max(clamp(sx, vidW), l + min);
+  if (handle.includes("n")) t = Math.min(clamp(sy, vidH), b - min);
+  if (handle.includes("s")) b = Math.max(clamp(sy, vidH), t + min);
   const left = evenDown(l);
   const top = evenDown(t);
   return { x: left, y: top, w: Math.max(min, evenDown(r - left)), h: Math.max(min, evenDown(b - top)) };

@@ -17,11 +17,6 @@
  * @property {number} fps
  * @property {number} size_bytes
  *
- * @typedef {Object} ThumbResult  Lazy card thumbnail from `clip_thumbnail`.
- * @property {string} path
- * @property {boolean} healthy
- * @property {number} duration  Clip seconds from the banner; 0 when unknown (cache hit).
- *
  * @typedef {Object} BatchThumb  One Clip's result from `clip_thumbnails` (batch).
  * @property {string} path        The source Clip path (the request key).
  * @property {string | null} thumb  Cached poster JPG path, or null if unrenderable.

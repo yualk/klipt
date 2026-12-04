@@ -3,6 +3,7 @@
 //! the compress path leans on. Everything here is pure (no process spawning) so
 //! it can be unit-tested without ffmpeg.
 
+use std::fmt::Write;
 use std::sync::atomic::AtomicBool;
 
 /// Options for a GIF / animated-WebP export.
@@ -29,64 +30,45 @@ pub(crate) fn gif_args(
 ) -> Vec<String> {
     let fps = opts.fps.clamp(1, 50);
     let width = opts.width.clamp(64, 1920);
-    let scale = format!("scale={width}:-1:flags=lanczos");
     // Retime first (when not 1x) so `fps` resamples the already-stretched
     // timeline. The input-side `-t {dur}` below still reads the same source
     // region, so the output simply plays it over `dur / speed` seconds.
     let setpts = speed_setpts_filter(speed)
         .map(|s| format!("{s},"))
         .unwrap_or_default();
+    let mut filter = format!("{setpts}fps={fps},scale={width}:-1:flags=lanczos");
+    let (filter_flag, codec_flags): (&str, &[&str]) = if opts.webp {
+        ("-vf", &["-c:v", "libwebp", "-lossless", "0", "-q:v", "75"])
+    } else {
+        filter.push_str(
+            ",split[s0][s1];[s0]palettegen=stats_mode=diff[p];\
+             [s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle",
+        );
+        ("-filter_complex", &[])
+    };
+    let tail = codec_flags
+        .iter()
+        .copied()
+        .chain(["-loop", "0", "-an", "-y", output]);
     // -ss before -i: fast keyframe seek, consistent with Trim/Compress.
-    let mut a: Vec<String> = vec![
+    [
         "-ss".into(),
         format!("{start}"),
         "-t".into(),
         format!("{dur}"),
         "-i".into(),
         input.to_string(),
-    ];
-    if opts.webp {
-        a.extend([
-            "-vf".into(),
-            format!("{setpts}fps={fps},{scale}"),
-            "-c:v".into(),
-            "libwebp".into(),
-            "-lossless".into(),
-            "0".into(),
-            "-q:v".into(),
-            "75".into(),
-            "-loop".into(),
-            "0".into(),
-            "-an".into(),
-            "-y".into(),
-            output.to_string(),
-        ]);
-    } else {
-        let filter = format!(
-            "{setpts}fps={fps},{scale},split[s0][s1];[s0]palettegen=stats_mode=diff[p];\
-             [s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"
-        );
-        a.extend([
-            "-filter_complex".into(),
-            filter,
-            "-loop".into(),
-            "0".into(),
-            "-an".into(),
-            "-y".into(),
-            output.to_string(),
-        ]);
-    }
-    a
+        filter_flag.into(),
+        filter,
+    ]
+    .into_iter()
+    .chain(tail.map(str::to_owned))
+    .collect()
 }
 
-/// The shared FFmpeg input/seek/duration/stream-map prefix for the Region
-/// `[start, start+dur]` of `input`, common to Trim and Compress. `-ss` before
-/// `-i` is the fast keyframe seek used everywhere. `video_map` selects the video
-/// stream(s) — `"0:v?"` keeps every video stream (a stream-copy Trim), `"0:v:0"`
-/// picks the first (a single-stream re-encode). Audio is mapped (`0:a?`) only
-/// when `include_audio`; simply omitting the map is how audio is dropped
-/// losslessly (no `-an` needed alongside `-c copy`). Pure — the per-encoder tail
-/// and output path are appended by the caller.
+/// Shared Trim/Compress input prefix. `dur` is an output cap (for a retimed
+/// compress, pass the post-retime length). `0:v?` keeps all video streams;
+/// `0:v:0` selects the first. Omitting the audio map drops audio losslessly.
 pub(crate) fn input_segment(
     path: &str,
     start: f64,
@@ -105,8 +87,7 @@ pub(crate) fn input_segment(
         video_map.to_string(),
     ];
     if include_audio {
-        a.push("-map".into());
-        a.push("0:a?".into());
+        a.extend(["-map".into(), "0:a?".into()]);
     }
     a
 }
@@ -141,85 +122,55 @@ pub(crate) fn audio_args(
     // whenever a tempo filter is present. The input-side `-t {dur}` reads the
     // same source region; atempo plays it over `dur / speed` seconds.
     let atempo = atempo_chain(speed);
-    if let Some(af) = &atempo {
-        a.push("-filter:a".into());
-        a.push(af.clone());
+    let copy = copy && atempo.is_none();
+    if let Some(af) = atempo {
+        a.extend(["-filter:a".into(), af]);
     }
-    if mp3 {
-        a.extend([
-            "-c:a".into(),
-            "libmp3lame".into(),
-            "-q:a".into(),
-            "2".into(),
-        ]);
-    } else if copy && atempo.is_none() {
-        a.extend([
-            "-c:a".into(),
-            "copy".into(),
-            "-movflags".into(),
-            "+faststart".into(),
-        ]);
+    let codec: &[&str] = if mp3 {
+        &["libmp3lame", "-q:a", "2"]
+    } else if copy {
+        &["copy"]
     } else {
-        a.extend([
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            "192k".into(),
-            "-movflags".into(),
-            "+faststart".into(),
-        ]);
+        &["aac", "-b:a", "192k"]
+    };
+    a.push("-c:a".into());
+    a.extend(codec.iter().map(|&flag| flag.to_owned()));
+    if !mp3 {
+        a.extend(["-movflags", "+faststart"].map(str::to_owned));
     }
     a.extend(["-y".into(), output.to_string()]);
     a
 }
 
-/// Options for waveform extraction.
-pub(crate) struct WaveformOpts {
-    /// Mono decode rate — low (a few kHz) keeps the PCM small; the peaks
-    /// reduction makes the exact rate visually irrelevant.
-    pub(crate) sample_rate: u32,
-}
-
-/// Build the FFmpeg args to decode `input`'s audio to raw mono s16le PCM on
-/// stdout (`pipe:1`), with video dropped. The caller reads the bytes and reduces
-/// them with `peaks`. Pure.
-pub(crate) fn waveform_args(input: &str, opts: &WaveformOpts) -> Vec<String> {
-    vec![
-        "-i".into(),
-        input.to_string(),
-        "-vn".into(),
-        "-ac".into(),
-        "1".into(),
-        "-ar".into(),
-        opts.sample_rate.to_string(),
-        "-f".into(),
-        "s16le".into(),
-        "pipe:1".into(),
+/// Decode mono PCM at 4 kHz to stdout for the Timeline waveform.
+pub(crate) fn waveform_args(input: &str) -> Vec<String> {
+    [
+        "-i", input, "-vn", "-ac", "1", "-ar", "4000", "-f", "s16le", "pipe:1",
     ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
-/// Reduce signed-16 PCM samples to `buckets` normalised amplitude values in
-/// `[0, 1]`, time-ordered, for drawing a waveform along the Timeline. Each
-/// bucket holds the RMS (average energy) of its slice — not the peak — so a clip
-/// that's loud but dynamic still shows contrast instead of every bucket pegging
-/// to the height from transient spikes. The set is then normalised to the
-/// loudest bucket so the waveform fills the height relative to the Clip's own
-/// average. Silence (or no audio → no samples) yields all zeros. Pure.
-pub(crate) fn peaks(samples: &[i16], buckets: usize) -> Vec<f32> {
+/// Reduce little-endian s16le PCM to RMS buckets, normalized to the loudest
+/// bucket. Read FFmpeg's bytes directly instead of allocating a PCM copy.
+pub(crate) fn peaks(pcm: &[u8], buckets: usize) -> Vec<f32> {
     let mut out = vec![0f32; buckets];
-    if buckets == 0 || samples.is_empty() {
+    let n = pcm.len() / 2;
+    if n == 0 {
         return out;
     }
-    let n = samples.len();
     for (i, bucket) in out.iter_mut().enumerate() {
-        let start = (i * n / buckets).min(n);
-        let end = (((i + 1) * n / buckets).max(start + 1)).min(n);
-        if start >= end {
-            continue; // more buckets than samples → leave this one at 0
-        }
-        let slice = &samples[start..end];
-        let sum_sq: f64 = slice.iter().map(|&s| (s as f64) * (s as f64)).sum();
-        *bucket = (sum_sq / slice.len() as f64).sqrt() as f32;
+        let start = i * n / buckets;
+        let end = ((i + 1) * n / buckets).max(start + 1);
+        let sum_sq: u64 = pcm[2 * start..2 * end]
+            .chunks_exact(2)
+            .map(|pair| {
+                let sample = i32::from(i16::from_le_bytes([pair[0], pair[1]]));
+                (sample * sample) as u64
+            })
+            .sum();
+        *bucket = (sum_sq as f64 / (end - start) as f64).sqrt() as f32;
     }
     let max = out.iter().copied().fold(0f32, f32::max);
     if max > 0.0 {
@@ -306,9 +257,7 @@ pub(crate) fn filmstrip_args(
             "cuda".into(),
         ]);
     } else {
-        // One decode thread: keyframe-only sampling is light and several of
-        // these run concurrently for card-hover sprites — cap the per-process
-        // footprint (see clip_thumbnail).
+        // Bound decoder threads when several hover previews run concurrently.
         a.extend(["-threads".into(), "1".into()]);
     }
     // `-skip_frame nokey` is a decoder option (emit only keyframes — the speed
@@ -357,36 +306,34 @@ pub(crate) fn quality_scale_filter(token: &str) -> Option<String> {
     Some(format!("scale=-2:'min(ih,{h})'"))
 }
 
-/// FFmpeg `crop` filter for a source-pixel rectangle `(x, y, w, h)`, or None
-/// when there's no crop. Note ffmpeg's argument order is `crop=out_w:out_h:x:y`
-/// (size first, then top-left offset) — not `x:y:w:h`. Pure.
-pub(crate) fn crop_filter(rect: Option<(u32, u32, u32, u32)>) -> Option<String> {
-    rect.map(|(x, y, w, h)| format!("crop={w}:{h}:{x}:{y}"))
-}
-
-/// Compose the optional crop + scale filters into a single `-vf` value (ffmpeg
-/// allows only one `-vf`). Crop must come first so the source frame is cropped
-/// and only then downscaled — reversing them would crop the already-scaled frame
-/// and keep the wrong region. None when neither filter is present. Pure.
-pub(crate) fn compose_vf(crop: Option<String>, scale: Option<String>) -> Option<String> {
-    match (crop, scale) {
-        (Some(c), Some(s)) => Some(format!("{c},{s}")),
-        (Some(c), None) => Some(c),
-        (None, Some(s)) => Some(s),
-        (None, None) => None,
+/// Compose the optional crop, scale and retime filters into the single `-vf`.
+/// Crop uses source-pixel coordinates, so it precedes scale; retime comes last.
+pub(crate) fn compose_vf(
+    crop: Option<(u32, u32, u32, u32)>,
+    scale: Option<String>,
+    setpts: Option<String>,
+) -> Option<String> {
+    // FFmpeg takes the crop size before the top-left offset.
+    let crop = crop.map(|(x, y, w, h)| format!("crop={w}:{h}:{x}:{y}"));
+    let mut filters = [crop, scale, setpts].into_iter().flatten();
+    let mut vf = filters.next()?;
+    for filter in filters {
+        vf.reserve(1 + filter.len());
+        vf.push(',');
+        vf.push_str(&filter);
     }
+    Some(vf)
 }
 
 /// True when `speed` is effectively 1x (no retime needed). The speed helpers all
 /// short-circuit on this so the 1x path stays byte-identical to the old args.
-fn is_unit_speed(speed: f64) -> bool {
+pub(crate) fn is_unit_speed(speed: f64) -> bool {
     (speed - 1.0).abs() < 1e-6
 }
 
 /// FFmpeg video `setpts` filter that retimes a clip to play at `speed`× (2.0 →
 /// half the timestamps → twice as fast; 0.5 → double the timestamps → half
-/// speed). None at 1x. Pure — composes into the single `-vf` via
-/// [`compose_vf_speed`].
+/// speed). None at 1x.
 pub(crate) fn speed_setpts_filter(speed: f64) -> Option<String> {
     if is_unit_speed(speed) {
         return None;
@@ -404,66 +351,17 @@ pub(crate) fn atempo_chain(speed: f64) -> Option<String> {
         return None;
     }
     let mut remaining = speed;
-    let mut stages: Vec<String> = Vec::new();
+    let mut chain = String::new();
     while remaining > 2.0 + 1e-9 {
-        stages.push("atempo=2.0".into());
+        chain.push_str("atempo=2.0,");
         remaining /= 2.0;
     }
     while remaining < 0.5 - 1e-9 {
-        stages.push("atempo=0.5".into());
+        chain.push_str("atempo=0.5,");
         remaining *= 2.0;
     }
-    stages.push(format!("atempo={remaining:.6}"));
-    Some(stages.join(","))
-}
-
-/// Like [`input_segment`] but for a speed-changed re-encode: the `-t` output cap
-/// is set to `out_dur` (the *post-retime* length, `dur / speed`) instead of the
-/// source-region length `dur`. `-ss`/`-i` still cover the source region
-/// `[start, start+dur]`; only the output-duration cap changes, because `setpts`
-/// stretches/compresses the output and a `-t {dur}` would truncate slow-motion.
-/// Pure.
-pub(crate) fn input_segment_out(
-    path: &str,
-    start: f64,
-    out_dur: f64,
-    video_map: &str,
-    include_audio: bool,
-) -> Vec<String> {
-    let mut a = vec![
-        "-ss".into(),
-        format!("{start}"),
-        "-i".into(),
-        path.to_string(),
-        "-t".into(),
-        format!("{out_dur}"),
-        "-map".into(),
-        video_map.to_string(),
-    ];
-    if include_audio {
-        a.push("-map".into());
-        a.push("0:a?".into());
-    }
-    a
-}
-
-/// Compose crop + scale + speed (`setpts`) into the single allowed `-vf`. Crop
-/// and scale keep their order from [`compose_vf`] (crop before scale); `setpts`
-/// is appended LAST — it only rewrites timestamps, so it's order-independent
-/// relative to the pixel filters and stays out of their way. None when all three
-/// are absent. Pure.
-pub(crate) fn compose_vf_speed(
-    crop: Option<String>,
-    scale: Option<String>,
-    setpts: Option<String>,
-) -> Option<String> {
-    let pixel = compose_vf(crop, scale);
-    match (pixel, setpts) {
-        (Some(p), Some(s)) => Some(format!("{p},{s}")),
-        (Some(p), None) => Some(p),
-        (None, Some(s)) => Some(s),
-        (None, None) => None,
-    }
+    let _ = write!(chain, "atempo={remaining:.6}");
+    Some(chain)
 }
 
 /// Set once NVENC has proven unsupported on this machine, so later compresses
@@ -803,23 +701,26 @@ mod tests {
     fn crop_filter_uses_ffmpeg_size_then_offset_order() {
         // ffmpeg order is crop=out_w:out_h:x:y, NOT x:y:w:h.
         assert_eq!(
-            crop_filter(Some((320, 180, 1280, 720))),
+            compose_vf(Some((320, 180, 1280, 720)), None, None),
             Some("crop=1280:720:320:180".to_string())
         );
-        assert_eq!(crop_filter(None), None);
+        assert_eq!(compose_vf(None, None, None), None);
     }
 
     #[test]
     fn compose_vf_puts_crop_before_scale() {
-        let crop = Some("crop=1280:720:0:0".to_string());
+        let crop = Some((0, 0, 1280, 720));
         let scale = Some("scale=-2:'min(ih,720)'".to_string());
         assert_eq!(
-            compose_vf(crop.clone(), scale.clone()),
+            compose_vf(crop, scale.clone(), None),
             Some("crop=1280:720:0:0,scale=-2:'min(ih,720)'".to_string())
         );
-        assert_eq!(compose_vf(crop.clone(), None), crop);
-        assert_eq!(compose_vf(None, scale.clone()), scale);
-        assert_eq!(compose_vf(None, None), None);
+        assert_eq!(
+            compose_vf(crop, None, None).as_deref(),
+            Some("crop=1280:720:0:0")
+        );
+        assert_eq!(compose_vf(None, scale.clone(), None), scale);
+        assert_eq!(compose_vf(None, None, None), None);
     }
 
     #[test]
@@ -929,9 +830,9 @@ mod tests {
     }
 
     #[test]
-    fn input_segment_out_caps_output_at_retimed_duration() {
+    fn input_segment_caps_output_at_retimed_duration() {
         // 0.5x of a 4 s region → 8 s of output; -ss/-i still cover the source.
-        let a = input_segment_out("in.mp4", 2.0, 8.0, "0:v:0", true);
+        let a = input_segment("in.mp4", 2.0, 8.0, "0:v:0", true);
         assert_eq!(flag_val(&a, "-ss"), Some("2"));
         assert_eq!(flag_val(&a, "-i"), Some("in.mp4"));
         assert_eq!(flag_val(&a, "-t"), Some("8"));
@@ -950,27 +851,27 @@ mod tests {
 
     #[test]
     fn compose_vf_speed_appends_setpts_last() {
-        let crop = Some("crop=1280:720:0:0".to_string());
+        let crop = Some((0, 0, 1280, 720));
         let scale = Some("scale=-2:'min(ih,720)'".to_string());
         let setpts = Some("setpts=0.500000*PTS".to_string());
         // crop, then scale, then setpts — pixel order preserved, retime last.
         assert_eq!(
-            compose_vf_speed(crop.clone(), scale.clone(), setpts.clone()),
+            compose_vf(crop, scale.clone(), setpts.clone()),
             Some("crop=1280:720:0:0,scale=-2:'min(ih,720)',setpts=0.500000*PTS".to_string())
         );
         // setpts alone (no crop/scale).
-        assert_eq!(compose_vf_speed(None, None, setpts.clone()), setpts);
-        // No retime → identical to compose_vf.
+        assert_eq!(compose_vf(None, None, setpts.clone()), setpts);
+        // No retime leaves the crop and scale filters unchanged.
         assert_eq!(
-            compose_vf_speed(crop.clone(), scale.clone(), None),
-            compose_vf(crop, scale)
+            compose_vf(crop, scale, None).as_deref(),
+            Some("crop=1280:720:0:0,scale=-2:'min(ih,720)'")
         );
-        assert_eq!(compose_vf_speed(None, None, None), None);
+        assert_eq!(compose_vf(None, None, None), None);
     }
 
     #[test]
     fn waveform_args_decodes_mono_pcm_to_stdout() {
-        let a = waveform_args("in.mp4", &WaveformOpts { sample_rate: 4000 });
+        let a = waveform_args("in.mp4");
         assert_eq!(flag_val(&a, "-i"), Some("in.mp4"));
         assert!(a.contains(&"-vn".to_string()), "should drop video");
         assert_eq!(flag_val(&a, "-ac"), Some("1"));
@@ -979,11 +880,15 @@ mod tests {
         assert_eq!(a.last().unwrap(), "pipe:1");
     }
 
+    fn pcm(samples: &[i16]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
     #[test]
     fn peaks_buckets_and_normalises_to_loudest() {
         // 4 buckets of 2 equal samples → RMS 0, 100, 0, 32767 → normalise to 32767.
-        let samples: Vec<i16> = vec![0, 0, 100, 100, 0, 0, 32767, 32767];
-        let p = peaks(&samples, 4);
+        let bytes = pcm(&[0, 0, 100, 100, 0, 0, 32767, 32767]);
+        let p = peaks(&bytes, 4);
         assert_eq!(p.len(), 4);
         assert_eq!(p[0], 0.0);
         assert_eq!(p[2], 0.0);
@@ -998,20 +903,21 @@ mod tests {
     #[test]
     fn peaks_handles_silence_and_clipping_edges() {
         // Silence → all zeros (no divide-by-zero).
-        assert_eq!(peaks(&[0, 0, 0, 0], 4), vec![0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(peaks(&pcm(&[0, 0, 0, 0]), 4), vec![0.0; 4]);
         // No samples (audio-less Clip) → flat waveform of the requested length.
         assert_eq!(peaks(&[], 3), vec![0.0, 0.0, 0.0]);
         // Negative clip is treated by magnitude; full-scale → 1.0.
-        let p = peaks(&[i16::MIN, i16::MIN, 0, 0], 2);
+        let p = peaks(&pcm(&[i16::MIN, i16::MIN, 0, 0]), 2);
         assert!(
             (p[0] - 1.0).abs() < 1e-6,
             "clipped negative fills: {}",
             p[0]
         );
         assert_eq!(p[1], 0.0);
-        // More buckets than samples doesn't panic; extra buckets stay 0.
-        let q = peaks(&[10_000, -10_000], 5);
-        assert_eq!(q.len(), 5);
-        assert!(q.iter().all(|&v| (0.0..=1.0).contains(&v)));
+        // With fewer samples than buckets, use the nearest sample; a dangling
+        // byte from a partial s16le sample isn't read.
+        let mut short = pcm(&[10_000, -10_000]);
+        short.push(0xff);
+        assert_eq!(peaks(&short, 5), vec![1.0; 5]);
     }
 }

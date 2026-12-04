@@ -5,9 +5,9 @@ ShadowPlay recordings) into something shareable — trim a moment **losslessly**
 compress / crop / convert it when you need a smaller file or a different format.
 Built to replace ClipChamp and beat LosslessCut on design.
 
-- **Lossless first** — the default Trim is an FFmpeg stream-copy (`-c copy`):
-  near-instant, zero quality loss, output lands next to the source as
-  `<name>_trim.mp4` and never overwrites the original.
+- **Lossless first** — the default Trim copies encoded packets without
+  re-encoding. Compatible MP4s stay in process; other Clips use the FFmpeg
+  sidecar. Results never overwrite the original.
 - **Lightweight** — Tauri + Svelte. A small native shell, not a Chromium bundle.
 - **GPU-aware** — re-encodes use NVIDIA NVENC when available, with an automatic
   libx264 CPU fallback.
@@ -89,13 +89,12 @@ Both FFmpeg payloads are gitignored because they are large, and both are SHA256-
 before staging:
 
 - **Sidecar** (`src-tauri/binaries/klipt-ffmpeg-<triple>[.exe]`) — a pinned GPL build (Gyan.dev
-  essentials 8.1.1 on Windows, BtbN 8.1.2 static on Linux; h264\_nvenc, libx264, aac). Does
-  the Trim / Compress / GIF / audio work and the filmstrip GPU/CPU fallback.
+  essentials 8.1.1 on Windows, BtbN 8.1.2 static on Linux). Runs re-encodes and
+  handles formats and files the in-process path cannot process.
 - **libav** (`src-tauri/vendor/ffmpeg` + `src-tauri/libav`) — a pinned BtbN **LGPL shared**
-  build (ffmpeg 8.1.2, decode-only). `vendor/ffmpeg` is `FFMPEG_DIR` (headers + link libs)
-  for the build; `libav/*.dll` / `libav/*.so.*` are the runtime libraries, copied next to
-  the binaries by `build.rs` and bundled beside the installed app. Used only for the fast
-  in-process filmstrip decode (open once, seek-decode the ~24 sampled keyframes).
+  build (FFmpeg 8.1.2) for metadata, compatible MP4 Trims and filmstrip previews.
+  `vendor/ffmpeg` supplies headers and import libraries; `build.rs` copies the
+  runtime libraries beside the built binaries. The installer bundles them.
 
 No system FFmpeg install is needed.
 

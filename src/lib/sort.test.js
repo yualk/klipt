@@ -35,6 +35,18 @@ describe("sortClips", () => {
     ]);
   });
 
+  it("breaks numeric ties by name in the selected direction while preserving equal names' order", () => {
+    const tied = ["clip10.mp4", "clip2.mp4", "CLIP2.mp4", "clip1.mp4"].map((name) => clip({ name }));
+    for (const key of ["date", "size"]) {
+      expect(sortClips(tied, key, "asc").map((c) => c.name)).toEqual([
+        "clip1.mp4", "clip2.mp4", "CLIP2.mp4", "clip10.mp4",
+      ]);
+      expect(sortClips(tied, key, "desc").map((c) => c.name)).toEqual([
+        "clip10.mp4", "clip2.mp4", "CLIP2.mp4", "clip1.mp4",
+      ]);
+    }
+  });
+
   it("does not mutate the input array", () => {
     const before = clips.map((c) => c.name);
     sortClips(clips, "size", "asc");

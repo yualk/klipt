@@ -6,7 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -59,12 +59,7 @@ pub(crate) struct ClipEntry {
     kind: &'static str,
 }
 
-/// List recent media in the watched folder (recursing into per-game subfolders),
-/// newest first. When a separate output folder is configured it is scanned too
-/// (deduplicated), so exports always show up in the overview even when they are
-/// written outside the watched tree. Declared `async` so Tauri runs the
-/// directory walk on its async runtime rather than the main thread, keeping the
-/// UI responsive during the scan.
+/// List recent media from the watched folder and the configured output folder.
 #[tauri::command]
 pub(crate) async fn list_recent_clips(
     folder: String,
@@ -78,97 +73,120 @@ pub(crate) async fn list_recent_clips(
         .map_err(|e| e.to_string())
 }
 
-/// The full library scan: the watched folder plus (when set) the output folder
-/// as a second root, deduplicated by path and sorted newest-first. Synchronous
-/// and filesystem-only, so it's unit-testable without a Tauri runtime.
+const MAX_DEPTH: usize = 3;
+
 fn scan_library(folder: &str, output_dir: Option<&str>) -> Vec<ClipEntry> {
-    let mut entries = Vec::new();
-    collect_clips(&PathBuf::from(folder), 0, &mut entries);
-    // The output folder may live outside the watched tree; scan it as a second
-    // root so exports are never invisible. When it's nested inside the watched
-    // folder the walk found everything already — the path-keyed dedup below
-    // drops the duplicates either way.
-    if let Some(out) = output_dir.map(str::trim).filter(|d| !d.is_empty()) {
-        let mut extra = Vec::new();
-        collect_clips(&PathBuf::from(out), 0, &mut extra);
-        // Files sitting directly in the output root have the output folder
-        // itself as their parent — label those "Exports" so they group sensibly
-        // in the game filter instead of leaking the folder name.
-        let out_root = PathBuf::from(out);
-        for e in &mut extra {
-            if Path::new(&e.path).parent() == Some(out_root.as_path()) {
-                e.game = "Exports".into();
-            }
+    let mut scan = Scan {
+        output: output_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Path::new),
+        ..Scan::default()
+    };
+    scan.walk(Path::new(folder), 0, MAX_DEPTH, false);
+    if let Some(output) = scan.output.take() {
+        scan.walk(output, 0, MAX_DEPTH, true);
+        if !scan.extra.is_empty() {
+            let seen: HashSet<_> = scan.watched.iter().map(|e| e.path.as_str()).collect();
+            scan.extra.retain(|e| !seen.contains(e.path.as_str()));
         }
-        let seen: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
-        entries.extend(extra.into_iter().filter(|e| !seen.contains(&e.path)));
     }
-    entries.sort_by_key(|e| Reverse(e.modified));
-    // The whole library is returned (the frontend windows the render, so card
-    // count no longer bounds DOM cost) — capped only as a safety valve against
-    // a watched folder pointed at something pathological. The scan stays
-    // sub-second into the thousands and runs off the UI thread.
-    entries.truncate(MAX_CLIPS);
-    entries
+    scan.watched.append(&mut scan.extra);
+    scan.watched.sort_by_key(|e| Reverse(e.modified));
+    scan.watched.truncate(MAX_CLIPS);
+    scan.watched
 }
 
-fn collect_clips(dir: &PathBuf, depth: usize, out: &mut Vec<ClipEntry>) {
-    if depth > 3 {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        // Skip symlinks / junctions (reparse points): following one risks a loop
-        // back to an ancestor or wandering off into an unrelated tree. We only
-        // want the real on-disk subfolders of the watched library.
-        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
-            continue;
-        }
-        if path.is_dir() {
-            collect_clips(&path, depth + 1, out);
-            continue;
-        }
-        // eq_ignore_ascii_case (inside media_kind) avoids allocating a
-        // lowercased String per file.
-        let Some(kind) = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .and_then(media_kind)
-        else {
-            continue;
+#[derive(Default)]
+struct Scan<'a> {
+    output: Option<&'a Path>,
+    watched: Vec<ClipEntry>,
+    extra: Vec<ClipEntry>,
+}
+
+impl Scan<'_> {
+    fn walk(&mut self, dir: &Path, depth: usize, mut limit: usize, separate: bool) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
         };
-        let Ok(meta) = entry.metadata() else { continue };
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let game = path
-            .parent()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        out.push(ClipEntry {
-            path: path.to_string_lossy().to_string(),
-            name: path
+        // Reuse this walk only on an exact spelling match. Path equality can
+        // normalize separators and dots, but dedup uses the returned strings.
+        if self
+            .output
+            .is_some_and(|out| out.as_os_str() == dir.as_os_str())
+        {
+            self.output = None;
+            limit = depth + MAX_DEPTH;
+        }
+        // Preserve watched entries first on equal timestamps, even when the
+        // output root extends a nested branch beyond the watched depth limit.
+        let extra = separate || depth > MAX_DEPTH;
+        for entry in rd.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if depth < limit {
+                    self.walk(&entry.path(), depth + 1, limit, separate);
+                }
+                continue;
+            }
+            let path = entry.path();
+            let Some(kind) = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .and_then(media_kind)
+            else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else { continue };
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let parent = path.parent();
+            let game = if separate && depth == 0 && parent == Some(dir) {
+                "Exports".into()
+            } else {
+                parent
+                    .and_then(Path::file_name)
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
+            let name = path
                 .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            game,
-            modified,
-            size_bytes: meta.len(),
-            kind,
-        });
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let path = path
+                .into_os_string()
+                .into_string()
+                .unwrap_or_else(|s| s.to_string_lossy().into_owned());
+            let clips = if extra {
+                &mut self.extra
+            } else {
+                &mut self.watched
+            };
+            clips.push(ClipEntry {
+                path,
+                name,
+                game,
+                modified,
+                size_bytes: meta.len(),
+                kind,
+            });
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     // A fresh, collision-free temp dir per call: tests in this crate run
@@ -193,8 +211,7 @@ mod tests {
         std::fs::write(game.join("notes.txt"), b"x").unwrap();
         std::fs::write(root.join("loose.webm"), b"x").unwrap();
 
-        let mut out = Vec::new();
-        collect_clips(&root, 0, &mut out);
+        let out = scan_library(&root.to_string_lossy(), None);
 
         assert_eq!(out.len(), 3, "should find 3 videos, skip the .txt");
         let names: std::collections::HashSet<_> = out.iter().map(|e| e.name.clone()).collect();
@@ -231,8 +248,7 @@ mod tests {
         std::fs::write(root.join("callout.m4a"), b"x").unwrap();
         std::fs::write(root.join("song.mp3"), b"x").unwrap();
 
-        let mut out = Vec::new();
-        collect_clips(&root, 0, &mut out);
+        let out = scan_library(&root.to_string_lossy(), None);
 
         let kind_of = |n: &str| out.iter().find(|e| e.name == n).map(|e| e.kind);
         assert_eq!(kind_of("moment.gif"), Some("anim"));
@@ -298,6 +314,50 @@ mod tests {
     }
 
     #[test]
+    fn scan_library_respects_each_roots_depth_and_keeps_watched_ties_first() {
+        let watched = unique_temp_dir("scan_depth");
+        let mut dirs = vec![watched.clone()];
+        for depth in 0..=7 {
+            let dir = &dirs[depth];
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::File::create(dir.join(format!("{depth}.mp4")))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+                .unwrap();
+            dirs.push(dir.join("sub"));
+        }
+
+        let folder = watched.to_str().unwrap();
+        let plain = scan_library(folder, None);
+        assert_eq!(plain.len(), 4);
+        for (depth, output) in dirs.iter().enumerate().take(5) {
+            let entries = scan_library(folder, Some(output.to_str().unwrap()));
+            assert_eq!(entries.len(), depth + 4);
+            for (entry, watched_entry) in entries.iter().zip(&plain) {
+                assert_eq!(entry.path, watched_entry.path);
+                assert_eq!(entry.game, watched_entry.game);
+            }
+            for (level, dir) in dirs.iter().enumerate().skip(4).take(depth) {
+                let expected_path = dir.join(format!("{level}.mp4"));
+                let entry = entries
+                    .iter()
+                    .find(|e| e.path == expected_path.to_str().unwrap())
+                    .unwrap();
+                assert_eq!(
+                    entry.game,
+                    if depth == 4 && level == 4 {
+                        "Exports"
+                    } else {
+                        "sub"
+                    }
+                );
+            }
+        }
+
+        std::fs::remove_dir_all(&watched).unwrap();
+    }
+
+    #[test]
     fn scan_library_without_output_dir_matches_plain_walk() {
         let watched = unique_temp_dir("scan_plain");
         std::fs::create_dir_all(&watched).unwrap();
@@ -325,8 +385,7 @@ mod tests {
         // A child that links back to its own parent — a classic walk loop.
         std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
 
-        let mut out = Vec::new();
-        collect_clips(&root, 0, &mut out);
+        let out = scan_library(&root.to_string_lossy(), None);
 
         // The loop is skipped, so the single real video is found exactly once
         // (and the walk terminates instead of re-entering via the link).

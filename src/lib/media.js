@@ -4,7 +4,7 @@
 // editor in audio-only mode. (The Rust scanner keeps the same lists in
 // src-tauri/src/library.rs; keep the two in sync.)
 
-import { VIDEO_EXTS } from "./video.js";
+export const VIDEO_EXTS = ["mp4", "mov", "mkv", "avi", "webm", "m4v"];
 
 /** Animated-image outputs (Klipt's own GIF/WebP exports). */
 export const ANIM_EXTS = ["gif", "webp"];
@@ -19,17 +19,21 @@ function extOf(path) {
   return m ? m[1].toLowerCase() : "";
 }
 
+/** @param {string} ext */
+function kindOf(ext) {
+  if (VIDEO_EXTS.includes(ext)) return "video";
+  if (ANIM_EXTS.includes(ext)) return "anim";
+  if (AUDIO_EXTS.includes(ext)) return "audio";
+  return null;
+}
+
 /**
  * Classify a path into its media kind, mirroring the backend's `media_kind`.
  * @param {string} path
  * @returns {"video" | "anim" | "audio" | null}
  */
 export function mediaKind(path) {
-  const e = extOf(path);
-  if (VIDEO_EXTS.includes(e)) return "video";
-  if (ANIM_EXTS.includes(e)) return "anim";
-  if (AUDIO_EXTS.includes(e)) return "audio";
-  return null;
+  return kindOf(extOf(path));
 }
 
 /**
@@ -47,7 +51,7 @@ export function isMediaFile(path) {
  * @returns {string | null}
  */
 export function kindBadge(path) {
-  const kind = mediaKind(path);
-  if (kind === null || kind === "video") return null;
-  return extOf(path).toUpperCase();
+  const ext = extOf(path);
+  const kind = kindOf(ext);
+  return kind && kind !== "video" ? ext.toUpperCase() : null;
 }

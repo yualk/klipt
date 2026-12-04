@@ -18,33 +18,23 @@ pub(crate) async fn run_ffmpeg(app: &AppHandle, args: Vec<String>) -> Result<Out
         .map_err(|e| e.to_string())
 }
 
-/// Run a one-shot ffmpeg job and turn a non-zero exit (or a missing expected
-/// output) into a `"{label} failed: {stderr}"` error — the success-or-format
-/// branch every one-shot command (Trim / GIF / thumbnail / filmstrip / audio)
-/// otherwise hand-rolls. `expect_file`, when given, is both the success check
-/// (the file must exist) and the cleanup target: a failed run best-effort
-/// removes the partial output ffmpeg may have already opened, so a half-written
-/// file never lingers next to a clip or skews the next collision-free name.
-/// Returns the `Output` on success so callers that need stderr (the thumbnail
-/// health probe) can still read it.
+/// Check that an export succeeded and wrote its file. Remove a partial output
+/// on failure so it neither appears in the library nor takes an output name.
 pub(crate) async fn run_ffmpeg_checked(
     app: &AppHandle,
     args: Vec<String>,
     label: &str,
-    expect_file: Option<&Path>,
-) -> Result<Output, String> {
+    expected: &Path,
+) -> Result<(), String> {
     let output = run_ffmpeg(app, args).await?;
-    let missing = expect_file.map(|p| !p.exists()).unwrap_or(false);
-    if !output.status.success() || missing {
-        if let Some(p) = expect_file {
-            let _ = std::fs::remove_file(p);
-        }
+    if !output.status.success() || !expected.exists() {
+        let _ = std::fs::remove_file(expected);
         return Err(format!(
             "{label} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(output)
+    Ok(())
 }
 
 /// Outcome of a streamed ffmpeg run — mirrors the bits of `Output` the encode
@@ -123,47 +113,29 @@ pub(crate) async fn run_ffmpeg_progress(
 /// first video stream's pixel dimensions. ffmpeg prints these lines in English
 /// regardless of system locale. Any field that can't be found stays 0.
 pub(crate) fn parse_ffmpeg_probe(stderr: &str) -> (f64, u32, u32, f64) {
-    let mut duration = 0.0;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut fps = 0.0;
-
-    // "  Duration: 00:02:34.56, start: 0.000000, bitrate: 8234 kb/s"
-    if let Some(idx) = stderr.find("Duration:") {
-        let token = stderr[idx + "Duration:".len()..]
-            .trim_start()
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim();
-        // Reuse the tested HH:MM:SS parser; "N/A"/malformed leaves duration at 0.
-        duration = parse_hms(token).unwrap_or(0.0);
-    }
-
-    // First "Video:" line carries dimensions as a WxH token, e.g.
-    // "Stream #0:0: Video: h264 ..., yuv420p, 1920x1080 [SAR 1:1 DAR 16:9], ..."
-    // Splitting on space/comma isolates "1920x1080"; the >=16 guard rejects the
-    // hex codec tag (e.g. "0x31637661" -> 0) and other stray tokens.
-    // Frame rate appears later on the same line as "<n> fps" (e.g. "60 fps",
-    // "59.94 fps"), so scan the tokens for both dimensions and the rate.
+    let duration = stderr
+        .split_once("Duration:")
+        .and_then(|(_, tail)| tail.split(',').next())
+        .and_then(|token| parse_hms(token.trim()))
+        .unwrap_or(0.0);
+    let (mut width, mut height, mut fps) = (0, 0, 0.0);
+    // The lower bound rejects codec tags such as `0x31637661`.
     if let Some(line) = stderr.lines().find(|l| l.contains("Video:")) {
-        let toks: Vec<&str> = line.split([' ', ',']).filter(|s| !s.is_empty()).collect();
-        for (i, tok) in toks.iter().enumerate() {
+        let mut previous = "";
+        for token in line.split([' ', ',']).filter(|token| !token.is_empty()) {
             if width == 0 {
-                if let Some((w, h)) = tok.split_once('x') {
-                    if let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) {
-                        if w >= 16 && h >= 16 {
-                            width = w;
-                            height = h;
-                        }
-                    }
+                let dimensions = token
+                    .split_once('x')
+                    .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+                    .filter(|&(w, h)| w >= 16 && h >= 16);
+                if let Some((w, h)) = dimensions {
+                    (width, height) = (w, h);
                 }
             }
-            if *tok == "fps" && i > 0 {
-                if let Ok(v) = toks[i - 1].parse::<f64>() {
-                    fps = v;
-                }
+            if token == "fps" {
+                fps = previous.parse().unwrap_or(fps);
             }
+            previous = token;
         }
     }
 
@@ -172,13 +144,13 @@ pub(crate) fn parse_ffmpeg_probe(stderr: &str) -> (f64, u32, u32, f64) {
 
 /// Parse "HH:MM:SS.ffff" into seconds. Returns None for "N/A" or malformed input.
 fn parse_hms(s: &str) -> Option<f64> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 3 {
+    let mut parts = s.split(':');
+    let h = parts.next()?.parse::<f64>().ok()?;
+    let m = parts.next()?.parse::<f64>().ok()?;
+    let sec = parts.next()?.parse::<f64>().ok()?;
+    if parts.next().is_some() {
         return None;
     }
-    let h = parts[0].parse::<f64>().ok()?;
-    let m = parts[1].parse::<f64>().ok()?;
-    let sec = parts[2].parse::<f64>().ok()?;
     Some(h * 3600.0 + m * 60.0 + sec)
 }
 
@@ -187,28 +159,28 @@ fn parse_hms(s: &str) -> Option<f64> {
 /// human-readable `out_time=HH:MM:SS.ffff`; every other key returns None. The
 /// early negative-sentinel timestamp clamps to 0, an overshoot clamps to 1, and
 /// a non-positive `total_secs` yields None (can't compute a fraction). Pure.
-// `!(total_secs > 0.0)` deliberately also rejects NaN (see prepare_output).
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn parse_progress(line: &str, total_secs: f64) -> Option<f64> {
-    if !(total_secs > 0.0) {
+    if total_secs <= 0.0 || total_secs.is_nan() {
         return None;
     }
     let line = line.trim();
     let secs = if let Some(v) = line.strip_prefix("out_time_us=") {
-        v.trim().parse::<f64>().ok().map(|us| us / 1_000_000.0)
-    } else if let Some(v) = line.strip_prefix("out_time=") {
-        parse_hms(v.trim())
+        v.trim().parse::<f64>().ok()? / 1_000_000.0
     } else {
-        None
-    }?;
+        parse_hms(line.strip_prefix("out_time=")?.trim())?
+    };
     Some((secs / total_secs).clamp(0.0, 1.0))
 }
 
-/// Probe a Clip's duration (seconds) and first-video-stream dimensions using
-/// ffmpeg's `-i` banner. ffmpeg exits non-zero when given no output file but
-/// prints the stream info to stderr first, which is what we parse.
-/// Best-effort: returns zeros on any failure.
+/// Probe off the async runtime. Use the sidecar for inputs the linked decoder
+/// can't fully describe; that retains the banner's best-effort partial results.
 pub(crate) async fn ffmpeg_probe(app: &AppHandle, path: &str) -> (f64, u32, u32, f64) {
+    let input = path.to_owned();
+    if let Ok(Some(info)) =
+        tauri::async_runtime::spawn_blocking(move || crate::libav::probe(&input)).await
+    {
+        return info;
+    }
     match run_ffmpeg(
         app,
         vec!["-hide_banner".into(), "-i".into(), path.to_string()],
@@ -257,8 +229,6 @@ mod tests {
 
     #[test]
     fn parse_progress_rejects_nan_and_negative_total() {
-        // `!(total_secs > 0.0)` rejects NaN (NaN > 0.0 is false) and negatives,
-        // so a bogus duration never yields a fraction.
         assert_eq!(parse_progress("out_time_us=5000000", f64::NAN), None);
         assert_eq!(parse_progress("out_time_us=5000000", -10.0), None);
     }

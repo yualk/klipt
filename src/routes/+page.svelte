@@ -34,12 +34,18 @@
    * @typedef {{ path: string, name: string }} Renaming
    * @typedef {{ startX: number, startIn: number, startOut: number, anchorT: number, moved: boolean, select: boolean }} RegionDrag
    * @typedef {{ startX: number, anchorT: number, selecting: boolean }} TrackGesture
+   * @typedef {import('$lib/types').CropRect} CropRect
+   * @typedef {{ startSx: number, startSy: number } & (
+   *   { mode: "draw" } | { mode: "move", startRect: CropRect } |
+   *   { mode: "resize", startRect: CropRect, handle: string }
+   * )} CropGesture
    * @typedef {Record<string, any>} Toast  Union of toast-builder outputs and inline {kind,...} objects.
    */
 
   // --- state ------------------------------------------------------------
   let watchedFolder = /** @type {string | null} */ ($state(null));
-  let recentClips = /** @type {import('$lib/types').ClipEntry[]} */ ($state([]));
+  // A scan replaces the entire library; individual entries aren't mutated.
+  let recentClips = /** @type {import('$lib/types').ClipEntry[]} */ ($state.raw([]));
   let gameFilter = $state("all");
   let dateFilter = $state("all");
   // Media-kind filter over the library (all / video / anim / audio). The
@@ -119,16 +125,13 @@
   // immediately instead of waiting on a fresh decode.
   /** @type {HTMLCanvasElement|null} */
   let stripCanvas = /** @type {HTMLCanvasElement | null} */ ($state(null));
-  // $state so the redraw $effect re-runs when the sprite finishes decoding,
-  // rather than relying solely on the imperative drawStrip() in img.onload.
+  // Reactive so the canvas redraws once the sprite finishes decoding.
   let stripImg = /** @type {HTMLImageElement | null} */ ($state(null)); // decoded <img> of clipFilmstrip, cached across redraws
   let hoverFrame = /** @type {HoverFrame | null} */ ($state(null)); // { x, idx, time } while hovering the Timeline
   // library-card hover scrubbing: lazily-fetched sprites + the hovered cell
   let filmstrips = /** @type {Record<string, string>} */ ($state({}));
-  const filmReq = new Set();
-  // Clips whose filmstrip decode permanently failed (e.g. corrupt) — kept out of
-  // the retry path so a hover doesn't re-spawn ffmpeg for them on every pass.
-  const filmFailed = new Set();
+  // A hover requests each sprite at most once, including failed decodes.
+  const cardFilmstripRequested = new Set();
   let cardHover = /** @type {CardHover | null} */ ($state(null)); // { path, idx }
   // lazily-rendered poster thumbnails, keyed by clip path
   let thumbs = /** @type {Record<string, string>} */ ($state({}));
@@ -147,16 +150,17 @@
   // border in the grid. Detected as a side effect of the thumbnail render.
   let badClips = /** @type {Record<string, boolean>} */ ($state({}));
   const thumbReq = new Set();
+  /** @type {Map<Element, string>} */
+  const thumbPaths = new Map();
+  /** @type {IntersectionObserver | undefined} */
+  let thumbObserver;
   // Paths whose card is currently within the prefetch viewport. A queued
   // thumbnail re-checks this when a worker picks it up: a card the user flicked
   // past before its turn is skipped (and re-enqueues if scrolled back), so a
   // fast scroll through a large library doesn't spawn ffmpeg for every fly-by.
   const thumbVisible = new Set();
-  // A LIFO stack, not a FIFO queue: when the user scrolls a large library the
-  // IntersectionObserver enqueues every card it sweeps past, but the ones worth
-  // rendering first are the most-recently-revealed (where the scroll settled).
-  // Popping the newest request means the cards on screen now jump ahead of the
-  // backlog of rows already scrolled past — those still render, just last.
+  // Pop the newest requests first so freshly revealed cards jump ahead of
+  // older ones when the user scrolls while thumbnail workers are busy.
   /** @type {string[]} */
   const thumbQueue = [];
   let thumbActive = 0;
@@ -193,7 +197,6 @@
   // value retimes the clip (setpts + pitch-preserving atempo), which forces a
   // re-encode — so a non-1x Lossless export reroutes through the compress path.
   // Resets to 1x on each clip load so a slow-mo never silently carries over.
-  const SPEEDS = [0.25, 0.5, 1, 1.5, 2, 4];
   let speed = $state(1);
 
   // True fullscreen (covers the taskbar) — distinct from the titlebar's
@@ -212,19 +215,16 @@
   // Quality mode picks an output resolution (downscale) — "source" keeps native.
   let quality = $state("source");
   let outputName = $state("");
-  // Ordered worst → best (left → right): 480p … Source keeps native resolution.
-  const QUALITY_PRESETS = [
-    ["480", "480p"],
-    ["720", "720p"],
-    ["1080", "1080p"],
-    ["source", "Source"],
+  const RESOLUTION_OPTIONS = [
+    { value: "source", label: "Source" },
+    { value: "1080", label: "1080p" },
+    { value: "720", label: "720p" },
+    { value: "480", label: "480p" },
   ];
   // GIF / animated-WebP export options (sane defaults; session-only).
   let gifFormat = $state("gif"); // 'gif' | 'webp'
   let gifFps = $state(15);
   let gifWidth = $state(640);
-  const GIF_FPS = [10, 15, 24, 30];
-  const GIF_WIDTHS = [360, 480, 640];
   // Timeline view toggles (persisted via localStorage). Off by default: the
   // hover preview is the primary scrubbing aid; these reveal the always-on
   // waveform / filmstrip strips.
@@ -239,12 +239,9 @@
   // whole frame; cropMode toggles the draw overlay. Per-clip + resolution-
   // specific, so both reset on every load (never persisted). Cropping forces a
   // re-encode (incompatible with lossless -c copy), so it routes via Compress.
-  let cropRect = /** @type {{x:number,y:number,w:number,h:number} | null} */ ($state(null));
+  let cropRect = /** @type {CropRect | null} */ ($state(null));
   let cropMode = $state(false);
-  let cropDrag = /** @type {{x0:number,y0:number} | null} */ (null); // in-progress draw
-  // Active pointer gesture on the crop overlay: drawing a new rect, moving the
-  // existing one, or resizing it from a given handle. null when idle.
-  let cropGesture = /** @type {{mode:"draw"|"move"|"resize", handle?:string, startSx:number, startSy:number, startRect?:{x:number,y:number,w:number,h:number}} | null} */ (null);
+  let cropGesture = /** @type {CropGesture | null} */ (null);
   let cropCursor = $state("crosshair"); // hover cursor over the overlay
   // The rendered <video> box within the stage, in px — the crop overlay matches
   // it exactly. Measured (not CSS-positioned) so it tracks the letterbox fit as
@@ -283,13 +280,8 @@
     { v: "#fb7185", label: "Rose" },
   ];
 
-  const SIZE_PRESETS = [10, 25, 50];
-
-  // Dropdown option lists for the export-options bar. Built once from the preset
-  // arrays above so the bar reads as a row of compact pickers (current value +
-  // caret) instead of long rows of number pills. Numeric lists are reversed so
-  // the menu reads highest-at-top, lowest-at-bottom.
-  const SPEED_OPTIONS = [...SPEEDS].reverse().map((s) => ({ value: s, label: s === 1 ? "1×" : `${s}×` }));
+  // Numeric menus read highest-at-top, lowest-at-bottom.
+  const SPEED_OPTIONS = [4, 2, 1.5, 1, 0.5, 0.25].map((s) => ({ value: s, label: `${s}×` }));
   const AUDIO_FMT_OPTIONS = [
     { value: "m4a", label: "M4A" },
     { value: "mp3", label: "MP3" },
@@ -298,10 +290,9 @@
     { value: "gif", label: "GIF" },
     { value: "webp", label: "WebP" },
   ];
-  const GIF_FPS_OPTIONS = [...GIF_FPS].reverse().map((f) => ({ value: f, label: String(f) }));
-  const GIF_WIDTH_OPTIONS = [...GIF_WIDTHS].reverse().map((w) => ({ value: w, label: `${w} px` }));
-  const SIZE_OPTIONS = [...SIZE_PRESETS].reverse().map((mb) => ({ value: mb, label: `${mb} MB` }));
-  const RESOLUTION_OPTIONS = [...QUALITY_PRESETS].reverse().map(([value, label]) => ({ value, label }));
+  const GIF_FPS_OPTIONS = [30, 24, 15, 10].map((f) => ({ value: f, label: String(f) }));
+  const GIF_WIDTH_OPTIONS = [640, 480, 360].map((w) => ({ value: w, label: `${w} px` }));
+  const SIZE_OPTIONS = [50, 25, 10].map((mb) => ({ value: mb, label: `${mb} MB` }));
   // Waveform as one SVG path (one DOM node) instead of a <rect> per bucket — the
   // data is constant per Clip, so this recomputes only on load. (waveformPath is
   // pure + unit-tested in $lib/format.js.)
@@ -322,17 +313,10 @@
     effMode === "compress" ? "small" : effMode === "gif" ? gifFormat : effMode === "audio" ? "audio" : "trim",
   );
   const defaultStem = $derived(`${baseStem}_${exportAction}`);
-  const outExt = $derived(
-    effMode === "compress"
-      ? "mp4"
-      : effMode === "gif"
-        ? gifFormat
-        : effMode === "audio"
-          ? audioFormat
-          : clip
-            ? clip.name.split(".").pop()
-            : "mp4",
+  const explicitOutExt = $derived(
+    effMode === "compress" ? "mp4" : effMode === "gif" ? gifFormat : effMode === "audio" ? audioFormat : null,
   );
+  const outExt = $derived(explicitOutExt ?? (clip ? clip.name.split(".").pop() : "mp4"));
   const modeLabel = $derived(
     effMode === "compress" ? "Compress" : effMode === "gif" ? gifFormat.toUpperCase() : effMode === "audio" ? audioFormat.toUpperCase() : "Trim",
   );
@@ -340,38 +324,35 @@
   const cropActive = $derived(cropRect != null);
   const cropPct = $derived(clip ? cropToPercent(cropRect, clip.width, clip.height) : null);
 
-  const games = $derived.by(() => {
-    const m = new Map();
+  const { gameCounts, kindCounts } = $derived.by(() => {
+    const gameCounts = new Map();
+    const kindCounts = { video: 0, anim: 0, audio: 0 };
     for (const c of recentClips) {
-      const g = c.game || "Other";
-      m.set(g, (m.get(g) || 0) + 1);
+      const game = c.game || "Other";
+      gameCounts.set(game, (gameCounts.get(game) || 0) + 1);
+      kindCounts[c.kind]++;
     }
-    return [...m.entries()].sort((a, b) => b[1] - a[1]);
+    return { gameCounts, kindCounts };
   });
-  // Sort the whole library once, keyed only to the ordering inputs — so typing
-  // in the search box (which changes `query` below) does NOT re-sort thousands
-  // of clips every keystroke. Filtering preserves order, so sorting upstream of
-  // the filter is equivalent to the old filter-then-sort, just far cheaper.
+  // Search and filters preserve the sort order, so they don't re-sort the library.
   const sortedClips = $derived(sortClips(recentClips, sortKey, sortDir));
   const filteredClips = $derived.by(() => {
-    const now = Date.now() / 1000;
+    const kind = kindFilter;
+    const game = gameFilter;
+    const date = dateFilter;
     const q = query.trim().toLowerCase();
-    return sortedClips.filter((c) => {
-      if (kindFilter !== "all" && c.kind !== kindFilter) return false;
-      if (gameFilter !== "all" && (c.game || "Other") !== gameFilter) return false;
-      if (!matchesDateFilter(c.modified, dateFilter, now)) return false;
-      if (q && !c.name.toLowerCase().includes(q) && !(c.game || "").toLowerCase().includes(q))
-        return false;
-      return true;
-    });
+    if (kind === "all" && game === "all" && date === "all" && !q) return sortedClips;
+
+    const now = date === "all" ? null : Date.now() / 1000;
+    return sortedClips.filter((c) =>
+      (kind === "all" || c.kind === kind) &&
+      (game === "all" || (c.game || "Other") === game) &&
+      (now === null || matchesDateFilter(c.modified, date, now)) &&
+      (!q || c.name.toLowerCase().includes(q) || (c.game || "").toLowerCase().includes(q))
+    );
   });
   // Kind counts drive the media-type dropdown; it only appears once the library
   // holds something other than plain videos (all-video libraries stay clean).
-  const kindCounts = $derived.by(() => {
-    const m = { video: 0, anim: 0, audio: 0 };
-    for (const c of recentClips) if (c.kind in m) m[/** @type {keyof typeof m} */ (c.kind)]++;
-    return m;
-  });
   const hasMixedMedia = $derived(kindCounts.anim > 0 || kindCounts.audio > 0);
   const kindOptions = $derived([
     { value: "all", label: "All media", count: recentClips.length },
@@ -391,7 +372,7 @@
 
   const gameOptions = $derived([
     { value: "all", label: "All games", count: recentClips.length },
-    ...games.map(([g, n]) => ({ value: g, label: g, count: n })),
+    ...[...gameCounts].sort((a, b) => b[1] - a[1]).map(([g, n]) => ({ value: g, label: g, count: n })),
   ]);
   const DATE_OPTIONS = [
     { value: "all", label: "All time" },
@@ -407,7 +388,7 @@
 
   // Reset a filter if its selected value disappears (e.g. after switching folders).
   $effect(() => {
-    if (gameFilter !== "all" && !games.some(([g]) => g === gameFilter)) gameFilter = "all";
+    if (gameFilter !== "all" && !gameCounts.has(gameFilter)) gameFilter = "all";
   });
   $effect(() => {
     if (kindFilter !== "all" && !hasMixedMedia) kindFilter = "all";
@@ -447,59 +428,40 @@
   });
 
   // --- thumbnails (lazy, concurrency-capped) ---------------------------
-  // Request a clip's thumbnail only once its card scrolls into view. The
-  // rootMargin prefetches a little below the fold so thumbs are usually ready
-  // by the time the card is fully visible. Once enqueued we stop observing —
-  // enqueueThumb dedups via thumbReq, so re-observing would be a no-op anyway.
+  // Prefetch near the viewport and drain only after the shared notification
+  // has queued all newly visible videos, so the first workers get full batches.
   /** @param {Element} node @param {string} path */
   function thumbOnVisible(node, path) {
-    let current = path;
-    const io = new IntersectionObserver(
-      (entries) => {
-        for (const e of entries) {
-          if (e.isIntersecting) {
-            // Keep observing (no unobserve): the visible set must stay accurate
-            // as the user scrolls so pumpThumbs can skip cards that have since
-            // left the viewport. enqueueThumb dedups, so repeat intersects are cheap.
-            thumbVisible.add(current);
-            enqueueThumb(current);
-          } else {
-            thumbVisible.delete(current);
-          }
+    const observer = thumbObserver ??= new IntersectionObserver((entries) => {
+      for (const { target, isIntersecting } of entries) {
+        const path = thumbPaths.get(target);
+        if (path === undefined) continue; // report queued before the card was destroyed
+        if (!isIntersecting) {
+          thumbVisible.delete(path);
+          continue;
         }
-      },
-      { rootMargin: "200px" },
-    );
-    io.observe(node);
+        thumbVisible.add(path);
+        // Animated posters are decoded by the webview; audio gets a waveform.
+        const kind = mediaKind(path);
+        if (kind === "audio") enqueueAudioCard(path);
+        else if (kind === "video" && !thumbReq.has(path)) {
+          thumbReq.add(path);
+          thumbQueue.push(path);
+        }
+      }
+      pumpThumbs();
+    }, { rootMargin: "200px" });
+
+    // The grid is keyed by path, so this node never changes clips.
+    thumbPaths.set(node, path);
+    observer.observe(node);
     return {
-      /** @param {string} next */
-      update(next) {
-        // The card was recycled to a different clip (windowed grid reuses nodes):
-        // the old path is no longer shown by THIS node.
-        thumbVisible.delete(current);
-        current = next;
-      },
       destroy() {
-        thumbVisible.delete(current);
-        io.disconnect();
+        observer.unobserve(node);
+        thumbPaths.delete(node);
+        thumbVisible.delete(path);
       },
     };
-  }
-  /** @param {string} path */
-  function enqueueThumb(path) {
-    // Only videos need an ffmpeg poster. Animated images render themselves in
-    // the webview (the card <img> is the file), and audio cards fetch a mini
-    // waveform + duration instead.
-    const kind = mediaKind(path);
-    if (kind === "audio") {
-      enqueueAudioCard(path);
-      return;
-    }
-    if (kind !== "video") return;
-    if (thumbReq.has(path)) return;
-    thumbReq.add(path);
-    thumbQueue.push(path);
-    pumpThumbs();
   }
   // Paint the first frame of a GIF/WebP onto a card <canvas> — a static poster
   // with no ffmpeg involved (the webview decodes both natively, and ffmpeg
@@ -507,25 +469,14 @@
   // when the real <img> is overlaid; a grid full of GIFs stays still.
   /** @param {HTMLCanvasElement} node @param {string} path */
   function animPoster(node, path) {
-    let current = path;
-    const draw = () => {
-      const src = convertFileSrc(current);
-      const img = new Image();
-      img.onload = () => {
-        if (convertFileSrc(current) !== src) return; // card was recycled mid-load
-        node.width = img.naturalWidth;
-        node.height = img.naturalHeight;
-        node.getContext("2d")?.drawImage(img, 0, 0);
-      };
-      img.src = src;
+    // The card is keyed by path, so the canvas is never reused for another file.
+    const img = new Image();
+    img.onload = () => {
+      node.width = img.naturalWidth;
+      node.height = img.naturalHeight;
+      node.getContext("2d")?.drawImage(img, 0, 0);
     };
-    draw();
-    return {
-      /** @param {string} next */
-      update(next) {
-        if (next !== current) { current = next; draw(); }
-      },
-    };
+    img.src = convertFileSrc(path);
   }
 
   // Fetch an audio card's waveform peaks + duration, once. Both come from
@@ -578,11 +529,9 @@
             if (res.thumb) {
               thumbs[res.path] = convertFileSrc(res.thumb);
               if (res.duration > 0) clipDurations[res.path] = res.duration;
-              if (res.healthy) delete badClips[res.path];
-              else badClips[res.path] = true;
-            } else {
-              badClips[res.path] = true;
             }
+            if (res.thumb && res.healthy) delete badClips[res.path];
+            else badClips[res.path] = true;
           }
         })
         .catch(() => { for (const p of batch) badClips[p] = true; })
@@ -654,7 +603,7 @@
       if (s.compress_by) compressBy = s.compress_by;
       if (typeof s.target_mb === "number") targetMb = s.target_mb;
       // Migrate legacy low/medium/high quality values to the new resolution set.
-      if (s.quality) quality = QUALITY_PRESETS.some(([v]) => v === s.quality) ? s.quality : "source";
+      if (s.quality) quality = RESOLUTION_OPTIONS.some((o) => o.value === s.quality) ? s.quality : "source";
       if (typeof s.delete_original === "boolean") deleteOriginal = s.delete_original;
       if (typeof s.include_audio === "boolean") includeAudio = s.include_audio;
       if (s.audio_format) audioFormat = s.audio_format;
@@ -672,24 +621,23 @@
 
   // The full settings object — always sent whole so a partial write can't drop
   // the watched folder or a previously-saved preference.
-  function settingsPayload() {
-    return {
-      watched_folder: watchedFolder,
-      export_mode: mode,
-      compress_by: compressBy,
-      target_mb: targetMb,
-      quality,
-      delete_original: deleteOriginal,
-      include_audio: includeAudio,
-      audio_format: audioFormat,
-      output_dir: outputDir,
-      naming_scheme: namingScheme.trim() || null,
-      accent,
-    };
-  }
   async function saveSettings() {
     try {
-      await invoke("set_settings", { settings: settingsPayload() });
+      await invoke("set_settings", {
+        settings: {
+          watched_folder: watchedFolder,
+          export_mode: mode,
+          compress_by: compressBy,
+          target_mb: targetMb,
+          quality,
+          delete_original: deleteOriginal,
+          include_audio: includeAudio,
+          audio_format: audioFormat,
+          output_dir: outputDir,
+          naming_scheme: namingScheme.trim() || null,
+          accent,
+        },
+      });
     } catch (e) {
       console.error(e);
     }
@@ -742,36 +690,39 @@
   // only — the backend `apply_naming_scheme` is the source of truth). previewName
   // is pure + unit-tested in $lib/format.js.
   const schemePreview = $derived(
-    previewName(
-      namingScheme,
-      baseStem || "clip",
-      exportAction,
-      effMode === "compress" ? "mp4" : effMode === "gif" ? gifFormat : effMode === "audio" ? audioFormat : "ext",
-    ),
+    previewName(namingScheme, baseStem || "clip", exportAction, explicitOutExt ?? "ext"),
   );
 
   async function chooseOutputDir() {
     const picked = await open({ directory: true, multiple: false, title: "Choose output folder" });
-    if (typeof picked === "string") {
-      outputDir = picked;
-      refreshClips(); // the new root's exports should appear right away
-    }
+    if (typeof picked === "string") setOutputDir(picked);
   }
-  function resetOutputDir() {
-    outputDir = null;
+  /** @param {string | null} dir */
+  function setOutputDir(dir) {
+    outputDir = dir;
     refreshClips();
   }
+  let libraryScan = 0;
   async function refreshClips() {
-    if (!watchedFolder) return;
+    const folder = watchedFolder;
+    const output = outputDir;
+    if (!folder) return;
+    const scan = ++libraryScan;
+    /** @type {import('$lib/types').ClipEntry[]} */
+    let next;
     try {
-      // The output folder is scanned as a second root (deduplicated) so exports
-      // written outside the watched tree still show up in the overview.
-      recentClips = /** @type {import('$lib/types').ClipEntry[]} */ (
-        await invoke("list_recent_clips", { folder: watchedFolder, outputDir })
-      );
+      next = await invoke("list_recent_clips", { folder, outputDir: output });
     } catch {
-      recentClips = [];
+      next = [];
     }
+    if (scan !== libraryScan || folder !== watchedFolder || output !== outputDir) return;
+    // Watcher notifications can follow an explicit refresh of the same library.
+    // Keep the snapshot when nothing changed so sorting and filtering stay cached.
+    if (next.length !== recentClips.length || next.some((clip, i) => {
+      const previous = recentClips[i];
+      return clip.path !== previous.path || clip.name !== previous.name || clip.game !== previous.game ||
+        clip.modified !== previous.modified || clip.size_bytes !== previous.size_bytes || clip.kind !== previous.kind;
+    })) recentClips = next;
   }
   async function chooseFolder() {
     const picked = await open({ directory: true, multiple: false, title: "Choose your clips folder" });
@@ -800,8 +751,6 @@
     e.stopPropagation();
     cardMenu = { x: e.clientX, y: e.clientY, clip: c };
   }
-  function closeCardMenu() { cardMenu = null; }
-  function onWindowPointerDown() { if (cardMenu) closeCardMenu(); }
   // Focus + select a freshly-mounted input (the rename field).
   /** @param {HTMLInputElement} node */
   function focusOnMount(node) { node.focus(); node.select?.(); }
@@ -841,14 +790,14 @@
     };
   }
 
-  /** @param {import('$lib/types').ClipEntry} c */
-  async function revealClip(c) {
-    closeCardMenu();
-    try { await revealItemInDir(c.path); } catch (e) { console.error(e); }
+  /** @param {string} path */
+  async function revealClip(path) {
+    cardMenu = null;
+    try { await revealItemInDir(path); } catch (e) { console.error(e); }
   }
-  /** @param {import('$lib/types').ClipEntry} c */
+  /** @param {{ path: string, name: string }} c */
   async function copyClip(c) {
-    closeCardMenu();
+    cardMenu = null;
     try {
       await invoke("copy_clip", { path: c.path });
       // Pure confirmation with no action — auto-dismiss after a moment, unless a
@@ -860,10 +809,11 @@
       toast = { kind: "err", msg: String(e) };
     }
   }
-  /** @param {import('$lib/types').ClipEntry} c */
+  /** @param {{ path: string, name: string }} c */
   function startRename(c) {
-    closeCardMenu();
+    cardMenu = null;
     renaming = { path: c.path, name: c.name.replace(/\.[^.]+$/, "") };
+    if (viewer?.path === c.path) viewer = null;
   }
   async function commitRename() {
     if (!renaming) return;
@@ -876,38 +826,17 @@
       toast = { kind: "err", msg: String(e) };
     }
   }
-  /** @param {import('$lib/types').ClipEntry} c */
-  async function deleteClipFromLibrary(c) {
-    closeCardMenu();
+  /** @param {string} path */
+  async function deleteClipFromLibrary(path) {
+    cardMenu = null;
+    if (viewer?.path === path) viewer = null;
     try {
-      await invoke("delete_clip", { path: c.path });
+      await invoke("delete_clip", { path });
       await refreshClips();
-      toast = deletedToast(c.path);
+      toast = deletedToast(path);
     } catch (e) {
       toast = { kind: "err", msg: String(e) };
     }
-  }
-
-  // --- media viewer (GIF / WebP) -----------------------------------------
-  // The same file actions a library card offers, on the viewed file.
-  async function viewerCopy() {
-    if (!viewer) return;
-    await copyClip(/** @type {import('$lib/types').ClipEntry} */ (/** @type {any} */ (viewer)));
-  }
-  async function viewerReveal() {
-    if (!viewer) return;
-    try { await revealItemInDir(viewer.path); } catch (e) { console.error(e); }
-  }
-  function viewerRename() {
-    if (!viewer) return;
-    renaming = { path: viewer.path, name: viewer.name.replace(/\.[^.]+$/, "") };
-    viewer = null; // the rename modal takes over; the grid refresh will show the new name
-  }
-  async function viewerDelete() {
-    if (!viewer) return;
-    const entry = viewer;
-    viewer = null;
-    await deleteClipFromLibrary(/** @type {import('$lib/types').ClipEntry} */ (/** @type {any} */ (entry)));
   }
 
   // Restore a trashed Clip from the Recycle Bin (Undo on the delete toast).
@@ -948,16 +877,6 @@
     if (regionIsFullClip()) regionMemory.delete(clip.path);
     else regionMemory.set(clip.path, { in: inPoint, out: outPoint, dur: duration });
   }
-  /** @param {string} path @param {number} dur @returns {{inPoint: number, outPoint: number}} */
-  function recallRegion(path, dur) {
-    const mem = regionMemory.get(path);
-    // Duration match is tolerant (probe vs <video> element disagree by a few ms
-    // on the same file); a real re-export shifts duration far more than 50ms.
-    if (mem && Math.abs(mem.dur - dur) < 0.05 && mem.out > mem.in) {
-      return { inPoint: Math.max(0, mem.in), outPoint: Math.min(dur, mem.out) };
-    }
-    return { inPoint: 0, outPoint: dur };
-  }
   /** @param {string} path */
   async function loadClip(path) {
     // Never start a load while an export (or another load) holds the busy lock —
@@ -976,25 +895,28 @@
       clip = { path, name: baseName(path), kind, ...info };
       videoSrc = convertFileSrc(path);
       duration = info.duration || 0;
-      const region = recallRegion(path, duration);
-      inPoint = region.inPoint;
-      outPoint = region.outPoint;
+      const mem = regionMemory.get(path);
+      // The probe and <video> can disagree by a few ms for the same file.
+      if (mem && Math.abs(mem.dur - duration) < 0.05 && mem.out > mem.in) {
+        inPoint = Math.max(0, mem.in);
+        outPoint = Math.min(duration, mem.out);
+      } else {
+        resetRegion();
+      }
       currentTime = 0;
       speed = 1; // a speed change is per-clip; never carry it into the next clip
       outputName = "";
-      // A crop is per-clip and resolution-specific — never carry it across loads.
-      cropRect = null;
-      cropMode = false;
-      cropDrag = null;
-      cropGesture = null;
-      // mode is a remembered preference now — don't reset it per Clip.
-      // Waveform + filmstrip are decorative + lazy — fetch without blocking.
-      waveform = null;
-      clipFilmstrip = null;
-      hoverFrame = null;
-      loadWaveform(path, gen);
-      // Audio has no frames — the waveform IS the visual; skip the filmstrip.
-      if (kind !== "audio") loadFilmstrip(path, gen, duration);
+      resetClipExtras();
+      // Decorative assets don't block the editor and only the active load can
+      // publish them. Audio has no frames, and video reuses the probed duration.
+      invoke("clip_waveform", { path, buckets: 400 })
+        .then(/** @param {number[]} data */ (data) => { if (gen === loadGen) waveform = data; })
+        .catch(() => {});
+      if (kind !== "audio") {
+        invoke("clip_filmstrip", { path, cols: FILM_COLS, duration })
+          .then(/** @param {string} p */ (p) => { if (gen === loadGen) clipFilmstrip = convertFileSrc(p); })
+          .catch(() => {});
+      }
     } catch (e) {
       if (gen !== loadGen) return; // a newer load is in charge; swallow this error
       toast = { kind: "err", msg: String(e) };
@@ -1005,48 +927,23 @@
       }
     }
   }
-  // Fetch the Timeline waveform for `path`, committing only if this load is
-  // still the active one. Failures are swallowed — the waveform is decorative.
-  /** @param {string} path @param {number} gen */
-  async function loadWaveform(path, gen) {
-    try {
-      const data = /** @type {number[]} */ (await invoke("clip_waveform", { path, buckets: 400 }));
-      if (gen === loadGen) waveform = data;
-    } catch {}
-  }
-  // Filmstrip for the loaded Clip — lazy, decorative, keyed to the active load.
-  // Passes the duration we already probed so the backend skips a redundant probe.
-  /** @param {string} path @param {number} gen @param {number} [dur] */
-  async function loadFilmstrip(path, gen, dur) {
-    try {
-      const p = /** @type {string} */ (await invoke("clip_filmstrip", { path, cols: FILM_COLS, duration: dur ?? null }));
-      if (gen === loadGen) clipFilmstrip = convertFileSrc(p);
-    } catch {}
-  }
   // Decode the loaded filmstrip sprite once into an <img> we can blit cells from.
   // Keyed to `clipFilmstrip` (a clip switch nulls then resets it, forcing a
   // reload); resizes reuse the cached image with no disk / ffmpeg work.
   $effect(() => {
     const src = clipFilmstrip;
     stripImg = null;
-    if (!src) { drawStrip(); return; }
+    if (!src) return;
     const img = new Image();
-    img.onload = () => { if (clipFilmstrip === src) { stripImg = img; drawStrip(); } };
+    img.onload = () => { if (clipFilmstrip === src) stripImg = img; };
     img.src = src;
   });
-  // Repaint the always-on strip when it's shown, the sprite changes, the canvas
-  // mounts, or the width changes (reading timelineWidth makes resize/fullscreen
-  // reactive). All redraws are pure canvas work — no new ffmpeg run.
+  // Redraw from the decoded sprite when the canvas mounts or resizes.
   $effect(() => {
-    const _ = [showFilmstrip, clipFilmstrip, timelineWidth, stripCanvas, stripImg]; // deps
-    drawStrip();
-  });
-  // Blit `k` evenly-spaced cells from the sprite across the strip's width, each
-  // at the clip's aspect (fallback 16:9) so frames never stretch. `k` grows with
-  // width up to the number of frames we actually have, capped so cells stay sane.
-  function drawStrip() {
+    void timelineWidth;
     const cv = stripCanvas;
-    if (!cv || !stripImg) return;
+    const img = stripImg;
+    if (!cv || !img) return;
     const cssW = cv.clientWidth;
     const cssH = cv.clientHeight;
     if (cssW <= 0 || cssH <= 0) return;
@@ -1057,16 +954,16 @@
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
-    const cellSrcW = stripImg.naturalWidth / FILM_COLS;
-    const cellSrcH = stripImg.naturalHeight;
+    const cellSrcW = img.naturalWidth / FILM_COLS;
+    const cellSrcH = img.naturalHeight;
     const aspect = clip && clip.height > 0 ? clip.width / clip.height : 16 / 9;
     const k = Math.max(4, Math.min(FILM_COLS, Math.round(cssW / (cssH * aspect))));
     const dCellW = cssW / k;
     for (let i = 0; i < k; i++) {
-      const srcIdx = k === 1 ? 0 : Math.round((i * (FILM_COLS - 1)) / (k - 1));
-      ctx.drawImage(stripImg, srcIdx * cellSrcW, 0, cellSrcW, cellSrcH, i * dCellW, 0, dCellW, cssH);
+      const srcIdx = Math.round((i * (FILM_COLS - 1)) / (k - 1));
+      ctx.drawImage(img, srcIdx * cellSrcW, 0, cellSrcW, cellSrcH, i * dCellW, 0, dCellW, cssH);
     }
-  }
+  });
   // Timeline hover preview: map the pointer to a time + filmstrip cell. Skipped
   // while a handle/region drag owns the pointer.
   /** @param {PointerEvent} e */
@@ -1086,42 +983,39 @@
   // pointer's x across the card to a frame cell.
   /** @param {string} path */
   function enqueueFilmstrip(path) {
-    // Hover-scrub sprites only make sense for videos: GIF/WebP cards already
-    // animate (they ARE the preview) and audio has no frames to strip.
-    if (mediaKind(path) !== "video") return;
-    if (filmReq.has(path) || filmFailed.has(path)) return;
-    filmReq.add(path);
+    if (cardFilmstripRequested.has(path)) return;
+    cardFilmstripRequested.add(path);
     invoke("clip_filmstrip", { path, cols: CARD_COLS, duration: clipDurations[path] ?? null })
       .then(/** @param {string} p */ (p) => (filmstrips[path] = convertFileSrc(p)))
-      // A failure is treated as permanent: drop the in-flight marker and remember
-      // it failed so hovering the card again doesn't re-spawn ffmpeg endlessly.
-      .catch(() => { filmReq.delete(path); filmFailed.add(path); });
+      .catch(() => {});
   }
-  /** @param {PointerEvent} e @param {string} path */
-  function onCardHover(e, path) {
-    const r = /** @type {HTMLElement} */ (e.currentTarget).getBoundingClientRect();
-    const frac = r.width > 0 ? Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) : 0;
-    // frac is already 0..1, so a unit "duration" turns it into a cell index.
-    cardHover = { path, idx: frameIndexAt(frac, CARD_COLS, 1) };
+  /** @param {PointerEvent} e @param {import('$lib/types').ClipEntry} clip */
+  function onCardHover(e, { path, kind }) {
+    if (kind === "audio") return;
+    let idx = 0;
+    if (kind === "video") {
+      const r = /** @type {HTMLElement} */ (e.currentTarget).getBoundingClientRect();
+      idx = frameIndexAt(r.width > 0 ? (e.clientX - r.left) / r.width : 0, CARD_COLS, 1);
+    }
+    if (cardHover?.path !== path || cardHover.idx !== idx) cardHover = { path, idx };
   }
   /** @param {string} path */
   function clearCardHover(path) {
     if (cardHover?.path === path) cardHover = null;
   }
-  function closeClip() {
-    rememberRegion(); // restore this Region if the Clip is reopened this session
-    loadGen++; // cancel any in-flight loadClip
-    stopShuttle();
-    if (videoEl) videoEl.pause();
-    clip = null;
-    videoSrc = null;
+  function resetClipExtras() {
+    clearCrop();
     waveform = null;
     clipFilmstrip = null;
     hoverFrame = null;
-    cropRect = null;
-    cropMode = false;
-    cropDrag = null;
-    playing = false;
+  }
+  function closeClip() {
+    rememberRegion(); // restore this Region if the Clip is reopened this session
+    loadGen++; // cancel any in-flight loadClip
+    shuttlePause();
+    clip = null;
+    videoSrc = null;
+    resetClipExtras();
     clearTimeout(idleTimer);
     uiVisible = true;
     refreshClips();
@@ -1153,10 +1047,6 @@
       stopWatch();
       return;
     }
-    playRaf = requestAnimationFrame(watchPlayback);
-  }
-  function startWatch() {
-    stopWatch();
     playRaf = requestAnimationFrame(watchPlayback);
   }
   function stopWatch() {
@@ -1222,7 +1112,12 @@
     // playing or paused. (Idle auto-hide stays playing-only.)
     if (!busy) uiVisible = false;
   }
-  function onPlay() { playing = true; startWatch(); scheduleHide(); }
+  function onPlay() {
+    playing = true;
+    stopWatch();
+    playRaf = requestAnimationFrame(watchPlayback);
+    scheduleHide();
+  }
   function onPause() { playing = false; stopWatch(); clearTimeout(idleTimer); uiVisible = true; }
 
   // --- J/K/L shuttle ----------------------------------------------------
@@ -1248,10 +1143,13 @@
     if (!revPrev) revPrev = ts;
     const dt = (ts - revPrev) / 1000;
     revPrev = ts;
-    let t = videoEl.currentTime + shuttleRate * dt; // shuttleRate is negative
-    if (t <= 0) { t = 0; videoEl.currentTime = 0; currentTime = 0; stopShuttle(); return; }
-    videoEl.currentTime = t;
-    currentTime = t;
+    const t = videoEl.currentTime + shuttleRate * dt; // shuttleRate is negative
+    if (t <= 0) {
+      seekTo(0);
+      stopShuttle();
+      return;
+    }
+    seekTo(t);
     revRaf = requestAnimationFrame(reverseStep);
   }
   function shuttleForward() {
@@ -1284,14 +1182,10 @@
   /** @param {number} dir */
   function stepFrame(dir) {
     if (!videoEl || !clip) return;
-    stopShuttle();
-    videoEl.pause();
-    playing = false;
+    shuttlePause();
     const fps = clip.fps > 0 ? clip.fps : 30;
     const next = timeOf(frameOf(currentTime, fps) + dir, fps);
-    const t = Math.max(0, Math.min(duration, next));
-    videoEl.currentTime = t;
-    currentTime = t;
+    seekTo(Math.max(0, Math.min(duration, next)));
   }
 
   // --- timeline interaction --------------------------------------------
@@ -1302,13 +1196,10 @@
   /** @param {number} clientX @param {HTMLElement} [el] */
   function timeFromX(clientX, el) {
     const r = (el ?? /** @type {HTMLElement} */ (timelineEl)).getBoundingClientRect();
-    let f = r.width > 0 ? (clientX - r.left) / r.width : 0;
-    f = Math.max(0, Math.min(1, f));
-    return f * duration;
+    return hoverTime(clientX, r.left, r.width, duration);
   }
-  /** @param {number} clientX @param {HTMLElement} [el] */
-  function seekTo(clientX, el) {
-    const t = timeFromX(clientX, el);
+  /** @param {number} t */
+  function seekTo(t) {
     if (videoEl) videoEl.currentTime = t;
     currentTime = t;
   }
@@ -1320,11 +1211,11 @@
     scrubbing = true;
     const el = /** @type {HTMLElement} */ (e.currentTarget);
     try { el.setPointerCapture(e.pointerId); } catch {}
-    seekTo(e.clientX, el);
+    seekTo(timeFromX(e.clientX, el));
   }
   /** @param {PointerEvent} e */
   function onScrubMove(e) {
-    if (scrubbing) seekTo(e.clientX, /** @type {HTMLElement} */ (e.currentTarget));
+    if (scrubbing) seekTo(timeFromX(e.clientX, /** @type {HTMLElement} */ (e.currentTarget)));
     onTimelineHover(e);
   }
   /** @param {PointerEvent} e */
@@ -1346,8 +1237,9 @@
     if (activeHandle) return;
     const el = /** @type {HTMLElement} */ (e.currentTarget);
     try { el.setPointerCapture(e.pointerId); } catch {}
-    seekTo(e.clientX, el);
-    trackGesture = { startX: e.clientX, anchorT: timeFromX(e.clientX), selecting: false };
+    const anchorT = timeFromX(e.clientX, el);
+    seekTo(anchorT);
+    trackGesture = { startX: e.clientX, anchorT, selecting: false };
   }
   // Shared by the track gesture and the full-Clip Region grab: reshape the
   // Region from the anchor to the pointer, previewing the frame under the edge
@@ -1358,7 +1250,7 @@
     const next = dragSelect(anchorT, t, duration);
     inPoint = next.inPoint;
     outPoint = next.outPoint;
-    if (videoEl) { videoEl.currentTime = t; currentTime = t; }
+    if (videoEl) seekTo(t);
   }
   /** @param {PointerEvent} e */
   function onTimelineMove(e) {
@@ -1376,7 +1268,7 @@
     try { /** @type {Element} */ (e.currentTarget).releasePointerCapture(e.pointerId); } catch {}
     // A completed sweep parks the playhead on the new in-point so Play (and
     // Region-scoped loop) previews the freshly selected moment immediately.
-    if (trackGesture.selecting && videoEl) { videoEl.currentTime = inPoint; currentTime = inPoint; }
+    if (trackGesture.selecting && videoEl) seekTo(inPoint);
     trackGesture = null;
   }
   /** @param {"in" | "out"} which @param {PointerEvent} e */
@@ -1439,35 +1331,29 @@
   /** @param {PointerEvent} e */
   function moveRegionDrag(e) {
     if (!regionDrag || !timelineEl) return;
-    const r = timelineEl.getBoundingClientRect();
     const deltaPx = e.clientX - regionDrag.startX;
-    if (!regionDrag.moved && Math.abs(deltaPx) < REGION_DRAG_THRESHOLD) {
-      onTimelineHover(e); // still a potential click — keep the preview live
-      return;
+    if (regionDrag.moved || Math.abs(deltaPx) >= REGION_DRAG_THRESHOLD) {
+      regionDrag.moved = true;
+      if (regionDrag.select) {
+        applyDragSelect(regionDrag.anchorT, e.clientX); // full-Clip Region → sweep a new one
+      } else {
+        const deltaSecs = (deltaPx / timelineEl.getBoundingClientRect().width) * duration;
+        const next = slideRegion(deltaSecs, regionDrag.startIn, regionDrag.startOut, duration);
+        inPoint = next.inPoint;
+        outPoint = next.outPoint;
+        if (videoEl) seekTo(inPoint);
+      }
     }
-    regionDrag.moved = true;
-    if (regionDrag.select) {
-      applyDragSelect(regionDrag.anchorT, e.clientX); // full-Clip Region → sweep a new one
-      onTimelineHover(e);
-      return;
-    }
-    const deltaSecs = (deltaPx / r.width) * duration;
-    const next = slideRegion(deltaSecs, regionDrag.startIn, regionDrag.startOut, duration);
-    inPoint = next.inPoint;
-    outPoint = next.outPoint;
-    if (videoEl) { videoEl.currentTime = inPoint; currentTime = inPoint; }
     onTimelineHover(e);
   }
   /** @param {PointerEvent} e */
   function endRegionDrag(e) {
     if (!regionDrag) return;
     try { /** @type {Element} */ (e.currentTarget).releasePointerCapture(e.pointerId); } catch {}
-    if (!regionDrag.moved) seekTo(e.clientX); // a tap on the Region seeks
-    else if (regionDrag.select && videoEl) { videoEl.currentTime = inPoint; currentTime = inPoint; }
+    if (!regionDrag.moved) seekTo(timeFromX(e.clientX)); // a tap on the Region seeks
+    else if (regionDrag.select && videoEl) seekTo(inPoint);
     regionDrag = null;
   }
-  function setInHere() { inPoint = Math.min(currentTime, outPoint - 0.05); }
-  function setOutHere() { outPoint = Math.max(currentTime, inPoint + 0.05); }
   // Reset the Region to the whole Clip ("A" — select all): the escape hatch
   // after any sweep/slide/handle work, and the setup for a fresh drag-select.
   function resetRegion() {
@@ -1478,20 +1364,16 @@
   // Keyboard nudging for the In/Out handles when focused (the only points with no
   // global keyboard equivalent). One frame per Arrow, ~1s with Shift; clamped so
   // the Region stays valid. stopPropagation keeps the global frame-step off.
-  /** @param {"in" | "out"} which @param {number} delta */
-  function nudgeHandle(which, delta) {
-    if (which === "in") inPoint = Math.max(0, Math.min(inPoint + delta, outPoint - 0.05));
-    else outPoint = Math.min(duration, Math.max(outPoint + delta, inPoint + 0.05));
-    if (videoEl) { videoEl.currentTime = which === "in" ? inPoint : outPoint; currentTime = videoEl.currentTime; }
-  }
   /** @param {"in" | "out"} which @param {KeyboardEvent} e */
   function onHandleKey(which, e) {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
     e.preventDefault();
     e.stopPropagation();
     const frame = clip && clip.fps > 0 ? 1 / clip.fps : 1 / 30;
-    const step = e.shiftKey ? 1 : frame;
-    nudgeHandle(which, e.key === "ArrowLeft" ? -step : step);
+    const delta = (e.shiftKey ? 1 : frame) * (e.key === "ArrowLeft" ? -1 : 1);
+    if (which === "in") inPoint = Math.max(0, Math.min(inPoint + delta, outPoint - 0.05));
+    else outPoint = Math.min(duration, Math.max(outPoint + delta, inPoint + 0.05));
+    if (videoEl) { videoEl.currentTime = which === "in" ? inPoint : outPoint; currentTime = videoEl.currentTime; }
   }
 
   /** @param {string} m */
@@ -1499,25 +1381,20 @@
     mode = m;
     // Crop only applies to the video re-encode path (Compress); drop it when
     // switching to GIF/Audio so a stale rect can't ride along unexpectedly.
-    if (m !== "compress" && m !== "lossless") {
-      cropMode = false;
-      cropRect = null;
-      cropDrag = null;
-      cropGesture = null;
-    }
+    if (m !== "compress" && m !== "lossless") clearCrop();
   }
 
   // --- spatial crop overlay --------------------------------------------
+  function clearCrop() {
+    cropMode = false;
+    cropRect = null;
+    cropGesture = null;
+  }
   function toggleCrop() {
     if (!clip) return;
-    cropMode = !cropMode;
-    // Turning the tool off removes the crop entirely — the box must not linger
-    // (and an unset crop re-enables the Lossless path).
-    if (!cropMode) {
-      cropRect = null;
-      cropDrag = null;
-      cropGesture = null;
-    }
+    // Turning off the tool removes the crop and re-enables Lossless.
+    if (cropMode) clearCrop();
+    else cropMode = true;
   }
   // Source-px tolerance for grabbing a crop edge/corner — ~12 CSS px mapped into
   // source space via the rendered video box.
@@ -1542,15 +1419,15 @@
     const { sx, sy } = screenToSource(e.clientX, e.clientY, r, clip.width, clip.height);
     // Grab an existing crop's handle/body first; only an empty-area press starts a
     // brand-new rectangle (so a finished crop is editable, not wiped on click).
-    const hit = cropActive ? hitTestCrop(sx, sy, cropRect, cropHandleTol()) : null;
-    if (hit === "move") {
-      cropGesture = { mode: "move", startSx: sx, startSy: sy, startRect: /** @type {any} */ ({ ...cropRect }) };
-    } else if (hit) {
-      cropGesture = { mode: "resize", handle: hit, startSx: sx, startSy: sy, startRect: /** @type {any} */ ({ ...cropRect }) };
-    } else {
+    const rect = cropRect;
+    const hit = rect ? hitTestCrop(sx, sy, rect, cropHandleTol()) : null;
+    if (!rect || !hit) {
       cropGesture = { mode: "draw", startSx: sx, startSy: sy };
-      cropDrag = { x0: sx, y0: sy };
       cropRect = null; // rebuild as the drag grows
+    } else if (hit === "move") {
+      cropGesture = { mode: "move", startSx: sx, startSy: sy, startRect: rect };
+    } else {
+      cropGesture = { mode: "resize", handle: hit, startSx: sx, startSy: sy, startRect: rect };
     }
     try { /** @type {Element} */ (e.currentTarget).setPointerCapture(e.pointerId); } catch {}
   }
@@ -1565,11 +1442,11 @@
       cropCursor = cursorForHandle(hit ?? "");
       return;
     }
-    if (cropGesture.mode === "draw" && cropDrag) {
-      cropRect = normalizeCrop(cropDrag.x0, cropDrag.y0, sx, sy, clip.width, clip.height);
-    } else if (cropGesture.mode === "move" && cropGesture.startRect) {
+    if (cropGesture.mode === "draw") {
+      cropRect = normalizeCrop(cropGesture.startSx, cropGesture.startSy, sx, sy, clip.width, clip.height);
+    } else if (cropGesture.mode === "move") {
       cropRect = moveCrop(cropGesture.startRect, sx - cropGesture.startSx, sy - cropGesture.startSy, clip.width, clip.height);
-    } else if (cropGesture.mode === "resize" && cropGesture.startRect && cropGesture.handle) {
+    } else {
       cropRect = resizeCrop(cropGesture.startRect, cropGesture.handle, sx, sy, clip.width, clip.height);
     }
   }
@@ -1578,7 +1455,6 @@
     if (!cropGesture) return;
     try { /** @type {Element} */ (e.currentTarget).releasePointerCapture(e.pointerId); } catch {}
     cropGesture = null;
-    cropDrag = null;
     // A real crop forces a re-encode — leave the lossless path automatically.
     if (cropRect && mode === "lossless") mode = "compress";
   }
@@ -1591,9 +1467,6 @@
     showFilmstrip = !showFilmstrip;
     lsSet("showFilmstrip", showFilmstrip ? "1" : "0");
   }
-  function toggleSortDir() {
-    sortDir = sortDir === "asc" ? "desc" : "asc";
-  }
 
   // --- export -----------------------------------------------------------
   async function exportClip() {
@@ -1601,74 +1474,37 @@
     busy = true;
     // A non-1x Lossless export is really a re-encode (it can't stream-copy), so
     // it gets the "Re-encoding" label and the streamed progress bar too.
-    const reencode = effMode === "compress" || (effMode === "lossless" && speed !== 1);
+    const compress = effMode === "compress";
+    const reencode = compress || (effMode === "lossless" && speed !== 1);
     busyLabel =
-      effMode === "compress" ? "Compressing" : effMode === "gif" ? "Rendering" : effMode === "audio" ? "Extracting audio" : speed !== 1 ? "Re-encoding" : "Trimming";
+      compress ? "Compressing" : effMode === "gif" ? "Rendering" : effMode === "audio" ? "Extracting audio" : speed !== 1 ? "Re-encoding" : "Trimming";
     uiVisible = true; // keep the dock (progress) visible even if idle-hidden
     // Re-encodes (Compress, and speed-changed Lossless) stream a progress bar;
     // a plain stream-copy Trim / GIF / audio keeps the spinner.
     compressProgress = reencode ? 0 : null;
     toast = null;
     try {
-      const name = outputName.trim() || null;
+      const params = { path: clip.path, start: inPoint, end: outPoint, outputName: outputName.trim() || null };
       let res;
-      if (effMode === "compress") {
-        res = await invoke("compress_clip", {
-          path: clip.path,
-          start: inPoint,
-          end: outPoint,
-          outputName: name,
-          mode: compressBy,
-          targetMb: compressBy === "size" ? targetMb : null,
-          quality: compressBy === "quality" ? quality : null,
-          includeAudio,
-          crop: cropRect,
-          speed,
-        });
-      } else if (effMode === "gif") {
-        res = await invoke("gif_clip", {
-          path: clip.path,
-          start: inPoint,
-          end: outPoint,
-          outputName: name,
-          format: gifFormat,
-          fps: gifFps,
-          width: gifWidth,
-          speed,
-        });
+      if (effMode === "gif") {
+        res = await invoke("gif_clip", { ...params, format: gifFormat, fps: gifFps, width: gifWidth, speed });
       } else if (effMode === "audio") {
-        res = await invoke("audio_clip", {
-          path: clip.path,
-          start: inPoint,
-          end: outPoint,
-          outputName: name,
-          format: audioFormat,
-          speed,
-        });
-      } else if (speed !== 1) {
-        // Lossless can't retime a stream copy, so a speed change re-encodes at
-        // near-lossless quality (source resolution, no crop) via the compress
-        // path. The user opted into this when they chose a non-1x speed.
+        res = await invoke("audio_clip", { ...params, format: audioFormat, speed });
+      } else if (compress || speed !== 1) {
+        // Lossless can't retime a stream copy; use source quality without a crop.
+        const method = compress ? compressBy : "quality";
+        const requestedQuality = compress ? quality : "source";
         res = await invoke("compress_clip", {
-          path: clip.path,
-          start: inPoint,
-          end: outPoint,
-          outputName: name,
-          mode: "quality",
-          targetMb: null,
-          quality: "source",
+          ...params,
+          mode: method,
+          targetMb: method === "size" ? targetMb : null,
+          quality: method === "quality" ? requestedQuality : null,
           includeAudio,
-          crop: null,
+          crop: compress ? cropRect : null,
           speed,
         });
       } else {
-        res = await invoke("trim_clip", {
-          path: clip.path,
-          start: inPoint,
-          end: outPoint,
-          outputName: name,
-          includeAudio,
-        });
+        res = await invoke("trim_clip", { ...params, includeAudio });
       }
 
       // The export exists on disk now — refresh the library in the background
@@ -1734,23 +1570,24 @@
     if (showSettings && e.key === "Escape") { showSettings = false; return; }
     if (showHelp && e.key === "Escape") { showHelp = false; return; }
     if (viewer && e.key === "Escape") { viewer = null; return; }
-    if (cardMenu && e.key === "Escape") { closeCardMenu(); return; }
+    if (cardMenu && e.key === "Escape") { cardMenu = null; return; }
+    const isTyping = isTypingTarget(e.target);
     // "?" toggles the shortcut help from anywhere (except while typing).
-    if (e.key === "?" && !isTypingTarget(e.target)) { e.preventDefault(); showHelp = !showHelp; return; }
+    if (e.key === "?" && !isTyping) { e.preventDefault(); showHelp = !showHelp; return; }
     // Escape leaves fullscreen before it would fall through to "back" (close clip).
     if (isFullscreen && e.key === "Escape") { e.preventDefault(); toggleFullscreen(); return; }
     // F11 toggles fullscreen everywhere (editor *and* library) — not just when a
     // clip is open — so you can still exit fullscreen after pressing Back.
-    if (e.key === "F11" && !isTypingTarget(e.target)) { e.preventDefault(); toggleFullscreen(); return; }
-    const action = resolveKey(e, { hasClip: !!clip, isTyping: isTypingTarget(e.target) });
+    if (e.key === "F11" && !isTyping) { e.preventDefault(); toggleFullscreen(); return; }
+    const action = resolveKey(e, { hasClip: !!clip, isTyping });
     if (!action) return;
     e.preventDefault();
     switch (action) {
       case "trim": exportClip(); break;
       case "back": closeClip(); break;
       case "playPause": togglePlay(); break;
-      case "setIn": setInHere(); break;
-      case "setOut": setOutHere(); break;
+      case "setIn": inPoint = Math.min(currentTime, outPoint - 0.05); break;
+      case "setOut": outPoint = Math.max(currentTime, inPoint + 0.05); break;
       case "selectAll": resetRegion(); break;
       case "shuttleRewind": shuttleRewind(); break;
       case "shuttlePause": shuttlePause(); break;
@@ -1772,24 +1609,21 @@
     if (sk && SORT_OPTIONS.some((o) => o.value === sk)) sortKey = sk;
     const sd = lsGet("sortDir");
     if (sd === "asc" || sd === "desc") sortDir = sd;
-    // Live compression progress from the backend's streamed ffmpeg run.
-    // `disposed` guards the async listen() registrations: if the component
-    // unmounts before a promise resolves, the unlisten fn is called immediately
-    // instead of being stored too late to ever run (a leaked listener).
+    // Unlisten immediately if a registration finishes after unmount.
     let disposed = false;
-    /** @type {(() => void) | undefined} */
-    let unProgress;
+    /** @type {(() => void)[]} */
+    const unlisteners = [];
+    /** @param {() => void} unlisten */
+    function keepUnlistener(unlisten) {
+      if (disposed) unlisten();
+      else unlisteners.push(unlisten);
+    }
     listen("compress-progress", /** @param {{payload: number}} e */ (e) => { compressProgress = e.payload; })
-      .then((f) => { if (disposed) f(); else unProgress = f; });
+      .then(keepUnlistener);
     // Filesystem watcher: a library root changed on disk — rescan. The backend
     // already debounced the burst, and the scan runs off the UI thread, so
     // refreshing eagerly (even while the editor is open) is fine.
-    /** @type {(() => void) | undefined} */
-    let unLibrary;
-    listen("library-changed", () => { refreshClips(); })
-      .then((f) => { if (disposed) f(); else unLibrary = f; });
-    /** @type {(() => void) | undefined} */
-    let un;
+    listen("library-changed", refreshClips).then(keepUnlistener);
     getCurrentWebview()
       .onDragDropEvent((event) => {
         const p = event.payload;
@@ -1801,12 +1635,15 @@
           if (f) openMedia(f);
         }
       })
-      .then((f) => { if (disposed) f(); else un = f; });
-    return () => { disposed = true; un && un(); unProgress && unProgress(); unLibrary && unLibrary(); };
+      .then(keepUnlistener);
+    return () => {
+      disposed = true;
+      for (const unlisten of unlisteners) unlisten();
+    };
   });
 </script>
 
-<svelte:window onkeydown={onKey} onpointerdown={onWindowPointerDown} />
+<svelte:window onkeydown={onKey} onpointerdown={() => { if (cardMenu) cardMenu = null; }} />
 
 <div class="app">
   <!-- ============ TITLEBAR ============ -->
@@ -1862,7 +1699,7 @@
               <Dropdown bind:value={gameFilter} options={gameOptions} label="Game" ariaLabel="Filter by game" />
               <Dropdown bind:value={dateFilter} options={DATE_OPTIONS} label="Date" ariaLabel="Filter by date" />
               <Dropdown bind:value={sortKey} options={SORT_OPTIONS} label="Sort" ariaLabel="Sort clips" />
-              <button class="iconlink sortdir" class:asc={sortDir === "asc"} onclick={toggleSortDir} aria-label="Toggle sort direction" title={sortDir === "asc" ? "Ascending — click for descending" : "Descending — click for ascending"}>
+              <button class="iconlink sortdir" class:asc={sortDir === "asc"} onclick={() => (sortDir = sortDir === "asc" ? "desc" : "asc")} aria-label="Toggle sort direction" title={sortDir === "asc" ? "Ascending — click for descending" : "Descending — click for ascending"}>
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 3 V13 M4.5 9.5 L8 13 L11.5 9.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
             </div>
@@ -1893,10 +1730,11 @@
           <div class="gridwrap" bind:this={gridWrapEl} bind:clientWidth={gridW} style="height:{gridWin.totalHeight}px">
             <div class="grid" style="transform:translateY({gridWin.padTop}px)">
               {#each visibleClips as c (c.path)}
+                {@const badge = c.kind === "video" ? null : kindBadge(c.name)}
                 <button class="card" class:bad={badClips[c.path]} use:thumbOnVisible={c.path}
                   onclick={() => openMedia(c.path, c.size_bytes)} oncontextmenu={(/** @type {MouseEvent} */ e) => openCardMenu(e, c)} title={c.path}
-                  onpointerenter={() => enqueueFilmstrip(c.path)}
-                  onpointermove={(/** @type {PointerEvent} */ e) => onCardHover(e, c.path)}
+                  onpointerenter={c.kind === "video" ? () => enqueueFilmstrip(c.path) : undefined}
+                  onpointermove={(/** @type {PointerEvent} */ e) => onCardHover(e, c)}
                   onpointerleave={() => clearCardHover(c.path)}>
                 <div class="thumb" class:loaded={c.kind === "anim" || (c.kind === "video" && thumbs[c.path])} class:audio={c.kind === "audio"}>
                   {#if c.kind === "anim"}
@@ -1922,8 +1760,8 @@
                   {:else}
                     <svg width="22" height="22" viewBox="0 0 24 24" fill="none"><path d="M8 6 L18 12 L8 18 Z" fill="currentColor"/></svg>
                   {/if}
-                  {#if kindBadge(c.name)}
-                    <span class="kindbadge mono">{kindBadge(c.name)}</span>
+                  {#if badge}
+                    <span class="kindbadge mono">{badge}</span>
                   {/if}
                   {#if cardHover?.path === c.path && filmstrips[c.path]}
                     <div class="thumbscrub" style="background-image:url({filmstrips[c.path]}); background-size:{CARD_COLS * 100}% 100%; background-position-x:{(cardHover.idx / (CARD_COLS - 1)) * 100}%"></div>
@@ -1975,7 +1813,7 @@
                   <svg class="bigwave" viewBox="0 0 {waveform.length} 100" preserveAspectRatio="none">
                     <path d={wavePath} />
                   </svg>
-                  <div class="waveplayhead" style="left:{duration > 0 ? (currentTime / duration) * 100 : 0}%"></div>
+                  <div class="waveplayhead" style="left:{pct(currentTime)}%"></div>
                 </div>
               {:else}
                 <svg width="44" height="44" viewBox="0 0 24 24" fill="none"><path d="M9 18 V5.5 L19 3.5 V16" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.5" cy="18" r="2.5" stroke="currentColor" stroke-width="1.2"/><circle cx="16.5" cy="16" r="2.5" stroke="currentColor" stroke-width="1.2"/></svg>
@@ -2266,13 +2104,14 @@
   {/if}
 
   {#if cardMenu}
+    {@const entry = cardMenu.clip}
     <div class="ctxmenu" style="left:{cardMenu.x}px; top:{cardMenu.y}px" onpointerdown={(e) => e.stopPropagation()} role="menu" tabindex="-1">
-      <button class="ctxitem" role="menuitem" onclick={() => { const c = /** @type {CardMenu} */ (cardMenu).clip; closeCardMenu(); openMedia(c.path, c.size_bytes); }}>Open</button>
-      <button class="ctxitem" role="menuitem" onclick={() => revealClip(/** @type {CardMenu} */ (cardMenu).clip)}>Reveal in folder</button>
-      <button class="ctxitem" role="menuitem" onclick={() => copyClip(/** @type {CardMenu} */ (cardMenu).clip)}>Copy</button>
-      <button class="ctxitem" role="menuitem" onclick={() => startRename(/** @type {CardMenu} */ (cardMenu).clip)}>Rename…</button>
+      <button class="ctxitem" role="menuitem" onclick={() => { cardMenu = null; openMedia(entry.path, entry.size_bytes); }}>Open</button>
+      <button class="ctxitem" role="menuitem" onclick={() => revealClip(entry.path)}>Reveal in folder</button>
+      <button class="ctxitem" role="menuitem" onclick={() => copyClip(entry)}>Copy</button>
+      <button class="ctxitem" role="menuitem" onclick={() => startRename(entry)}>Rename…</button>
       <div class="ctxsep"></div>
-      <button class="ctxitem danger" role="menuitem" onclick={() => deleteClipFromLibrary(/** @type {CardMenu} */ (cardMenu).clip)}>Delete</button>
+      <button class="ctxitem danger" role="menuitem" onclick={() => deleteClipFromLibrary(entry.path)}>Delete</button>
     </div>
   {/if}
 
@@ -2295,7 +2134,7 @@
               {outputDir || "Next to the original clip"}
             </span>
             <button class="btn ghost sm" onclick={chooseOutputDir}>Choose…</button>
-            {#if outputDir}<button class="link" onclick={resetOutputDir}>Reset</button>{/if}
+            {#if outputDir}<button class="link" onclick={() => setOutputDir(null)}>Reset</button>{/if}
           </div>
         </div>
 
@@ -2350,6 +2189,7 @@
   {/if}
 
   {#if viewer}
+    {@const entry = viewer}
     <!-- GIF/WebP viewer: the webview animates the file natively; the trim editor
          can't play these, so viewing + file actions happen right here. -->
     <div class="modalmask" onpointerdown={() => (viewer = null)} role="presentation">
@@ -2366,10 +2206,10 @@
         <div class="viewerrow">
           <span class="viewermeta mono">{kindBadge(viewer.name) ?? ""}{viewer.size_bytes ? ` · ${fmtSize(viewer.size_bytes)}` : ""}</span>
           <div class="vieweractions">
-            <button class="btn ghost sm" onclick={viewerCopy} title="Copy the file to the clipboard — paste it into Discord, chat, or a folder">Copy</button>
-            <button class="btn ghost sm" onclick={viewerReveal}>Reveal in folder</button>
-            <button class="btn ghost sm" onclick={viewerRename}>Rename…</button>
-            <button class="btn ghost sm danger" onclick={viewerDelete}>Delete</button>
+            <button class="btn ghost sm" onclick={() => copyClip(entry)} title="Copy the file to the clipboard — paste it into Discord, chat, or a folder">Copy</button>
+            <button class="btn ghost sm" onclick={() => revealClip(entry.path)}>Reveal in folder</button>
+            <button class="btn ghost sm" onclick={() => startRename(entry)}>Rename…</button>
+            <button class="btn ghost sm danger" onclick={() => deleteClipFromLibrary(entry.path)}>Delete</button>
           </div>
         </div>
       </div>
