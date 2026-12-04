@@ -1,6 +1,4 @@
-# Klipt
-
-<img src="static/klipt-icon.svg" alt="Klipt Offcut logo" width="64" height="64" />
+# <img src="static/klipt-icon.svg" alt="" width="36" height="36" align="absmiddle" />&nbsp; Klipt
 
 A Windows desktop app for trimming a moment from a game recording without
 re-encoding. Use Compress, Crop, GIF/WebP or Audio only when you need a different
