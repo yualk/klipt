@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "klipt"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "clipboard-win",
  "ffmpeg-the-third",
