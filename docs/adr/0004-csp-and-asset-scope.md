@@ -20,7 +20,7 @@ only what the UI actually uses:
 - `script-src 'self'`: no inline scripts. Tauri appends its own nonces for the
   IPC bootstrap automatically.
 - `connect-src` includes `ipc:`/`http://ipc.localhost` (Tauri IPC) and
-  `ws://localhost:1420` (Vite HMR in `tauri dev`; inert in a packaged build).
+  `ws://localhost:1420` (used by Vite HMR in `tauri dev`).
 
 **Asset scope.** The watched folder is chosen by the user at runtime and can sit
 on any drive, so a static config glob can't both be tight *and* cover it. Instead
@@ -31,12 +31,10 @@ exactly Klipt's own directories via `asset_protocol_scope().allow_directory(…)
 - the **watched folder** and **output dir**, granted at startup from saved
   settings and re-granted in `set_settings` whenever the user picks a new folder.
 
-The result: the webview can read the clips library, the export dir, and Klipt's
-cache — and nothing else — instead of the entire filesystem.
+These grants are additive. Changing a folder adds access to the new path; it
+does not revoke access to a path previously granted in the same session.
 
 ## Trade-off
 
-Playback of a clip outside the watched/output folders (e.g. a path typed in by a
-future feature) would need an explicit grant. That's the point: access is additive
-and intentional rather than wide-open. If a future flow needs a new location, call
-`allow_directory` for it rather than widening the static scope back to `**`.
+For a new playback flow that needs file access, grant only the selected path or
+required folder. Do not add a wildcard to the static scope.

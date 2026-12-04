@@ -1,16 +1,8 @@
 # Klipt
 
-A lightweight, fast Windows desktop app for turning game clips (primarily NVIDIA
-ShadowPlay recordings) into something shareable — trim a moment **losslessly**, or
-compress / crop / convert it when you need a smaller file or a different format.
-Built to replace ClipChamp and beat LosslessCut on design.
-
-- **Lossless first** — the default Trim copies encoded packets without
-  re-encoding. Compatible MP4s stay in process; other Clips use the FFmpeg
-  sidecar. Results never overwrite the original.
-- **Lightweight** — Tauri + Svelte. A small native shell, not a Chromium bundle.
-- **GPU-aware** — re-encodes use NVIDIA NVENC when available, with an automatic
-  libx264 CPU fallback.
+A Windows desktop app for trimming a moment from a game recording without
+re-encoding. Use Compress, Crop, GIF/WebP or Audio only when you need a different
+size or format.
 
 ## Features
 
@@ -46,18 +38,18 @@ Built to replace ClipChamp and beat LosslessCut on design.
 - Delete moves the original to the Recycle Bin with a one-click **Undo** to restore it.
 
 ### Settings & quality-of-life
-- Configurable output location and a naming-scheme template
-  (tokens: `{name}`, `{stem}`, `{action}`, `{ext}`, `{n}`), plus a theme accent.
+- Configurable output location, naming template (`{name}` and `{action}`) and theme accent.
 - Remembers your last export settings across sessions.
 - Keyboard shortcuts in the editor:
   - `Enter` export · `Esc` back · `Space` play/pause
   - `I` / `O` set in / out · `A` select whole clip · `J` / `K` / `L` shuttle rewind / pause / forward
   - `←` `→` (or `,` `.`) step one frame
 
-## Design & decisions
+## Project references
 
-- Glossary: [`CONTEXT.md`](./CONTEXT.md)
-- Architecture decisions: [`docs/adr/`](./docs/adr/)
+- [Glossary](CONTEXT.md) and [working with domain terms](docs/agents/domain.md)
+- [Architecture decisions](docs/adr/)
+- [Issue workflow](docs/agents/issue-tracker.md) and [triage labels](docs/agents/triage-labels.md)
 
 ## Develop
 
@@ -85,18 +77,8 @@ bash scripts/fetch-libav.sh    # pinned LGPL shared libav* for the filmstrip
 npm run tauri dev
 ```
 
-Both FFmpeg payloads are gitignored because they are large, and both are SHA256-verified
-before staging:
-
-- **Sidecar** (`src-tauri/binaries/klipt-ffmpeg-<triple>[.exe]`) — a pinned GPL build (Gyan.dev
-  essentials 8.1.1 on Windows, BtbN 8.1.2 static on Linux). Runs re-encodes and
-  handles formats and files the in-process path cannot process.
-- **libav** (`src-tauri/vendor/ffmpeg` + `src-tauri/libav`) — a pinned BtbN **LGPL shared**
-  build (FFmpeg 8.1.2) for metadata, compatible MP4 Trims and filmstrip previews.
-  `vendor/ffmpeg` supplies headers and import libraries; `build.rs` copies the
-  runtime libraries beside the built binaries. The installer bundles them.
-
-No system FFmpeg install is needed.
+The staging scripts verify both FFmpeg downloads before installing them. No
+system FFmpeg install is needed.
 
 ## Build
 
@@ -106,13 +88,7 @@ npm run tauri build
 
 ## Releasing
 
-```sh
-npm run set-version -- 0.4.1          # bumps tauri.conf.json, package.json, Cargo.toml, Cargo.lock
-git commit -am "chore: bump version to 0.4.1"
-git push origin main
-git tag -a v0.4.1 -m "Klipt 0.4.1" && git push origin v0.4.1
-```
-
-The tag push triggers `.github/workflows/release.yml`, which builds the Windows installer
-(`.msi` + NSIS `.exe`) on GitHub's runner and attaches it to a **draft** release. Review it
-on the [Releases page](https://github.com/uoRetr0/klipt/releases) and click **Publish**.
+Run `npm run set-version -- <version>` before tagging. A matching `v<version>`
+tag triggers a Windows installer build and creates a **draft**. Review the
+installers on the [Releases page](https://github.com/uoRetr0/klipt/releases)
+before publishing.

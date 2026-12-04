@@ -1,8 +1,5 @@
 name: Release
 
-# Builds the Windows installer and attaches it to a DRAFT GitHub release, so a
-# human reviews and clicks publish. Trigger by pushing a version tag (v*) or
-# running the workflow manually with a tag input.
 on:
   push:
     tags: ['v*']
@@ -18,6 +15,8 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,6 +27,9 @@ jobs:
           node-version: 20
           cache: npm
 
+      - name: Check release tag and Tauri config
+        run: node scripts/check-tauri-config.mjs --release "$env:RELEASE_TAG"
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -37,21 +39,18 @@ jobs:
       - name: Stage FFmpeg sidecar
         run: powershell -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg.ps1
 
-      # Stage the in-process libav (LGPL shared) so ffmpeg-sys-the-third links at
-      # build time and the DLLs are present for tauri.conf bundle.resources to
-      # ship next to the exe. Needs libclang (windows-latest ships LLVM; see
-      # .cargo/config.toml LIBCLANG_PATH).
       - name: Stage libav (LGPL shared)
         run: powershell -ExecutionPolicy Bypass -File scripts/fetch-libav.ps1
 
-      # tauri-action runs the tauri build (which runs beforeBuildCommand to build
-      # the frontend), then creates/updates the draft release and uploads the
-      # .msi + NSIS installer.
+      - name: Check staged libav bundle resources
+        run: node scripts/check-tauri-config.mjs --staged-windows-bundle
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ inputs.tag || github.ref_name }}
-          releaseName: Klipt ${{ inputs.tag || github.ref_name }}
+          tagName: ${{ env.RELEASE_TAG }}
+          releaseName: Klipt ${{ env.RELEASE_TAG }}
           releaseDraft: true
           prerelease: false
+          args: -- --locked

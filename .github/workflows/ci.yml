@@ -21,37 +21,38 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Check Tauri config and app version
+        run: node scripts/check-tauri-config.mjs
+
       # Cache the cargo registry + target dir keyed on Cargo.lock.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
 
-      # The FFmpeg sidecar is gitignored; stage the pinned build so the Rust
-      # shell's externalBin resolves during compile.
       - name: Stage FFmpeg sidecar
         run: powershell -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg.ps1
 
-      # The in-process libav (LGPL shared) is gitignored too; stage it so
-      # ffmpeg-sys-the-third finds FFMPEG_DIR (include + import libs) at build
-      # time and the linked test/shell binaries find the DLLs at run time.
-      # bindgen needs libclang: windows-latest ships LLVM at C:\Program Files\LLVM
-      # and .cargo/config.toml points LIBCLANG_PATH there.
       - name: Stage libav (LGPL shared)
         run: powershell -ExecutionPolicy Bypass -File scripts/fetch-libav.ps1
 
-      # Style + lint gate. fmt is whitespace-only so it runs first and fails fast;
-      # clippy is gated at -D warnings to keep the tree warning-clean.
+      - name: Check staged libav bundle resources
+        run: node scripts/check-tauri-config.mjs --staged-windows-bundle
+
       - name: Rustfmt
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 
       - name: Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Compile shell
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+        run: cargo build --locked --manifest-path src-tauri/Cargo.toml
 
   frontend:
     name: Frontend (test + build)
@@ -73,8 +74,5 @@ jobs:
       - name: Build frontend
         run: npm run build
 
-      # svelte-check still has a large pre-existing error baseline; surface the
-      # svelte-check is now clean, so this is a hard gate — a new type error
-      # fails CI rather than just printing a count.
       - name: Typecheck
         run: npm run check

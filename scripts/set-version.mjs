@@ -1,12 +1,5 @@
 #!/usr/bin/env node
-// Bumps Klipt's version in the four files that must agree, so releases don't
-// drift. Run before tagging a release:
-//
-//   node scripts/set-version.mjs 0.3.3
-//   npm run set-version -- 0.3.3      # (the -- is required by npm)
-//
-// Then commit, tag v<version>, and push the tag — the Release workflow builds
-// the Windows installer and drafts a GitHub release.
+// Bump all manifest and lockfile versions together.
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -25,6 +18,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 // leaving a version behind. Replacements are surgical to preserve formatting/EOL.
 const targets = [
   ["package.json", /("version":\s*")[^"]+(")/],
+  ["package-lock.json", /(^  "version":\s*")[^"]+(")/m],
+  ["package-lock.json", /("":\s*\{\s*"name":\s*"klipt",\s*"version":\s*")[^"]+(")/],
   ["src-tauri/tauri.conf.json", /("version":\s*")[^"]+(")/],
   ["src-tauri/Cargo.toml", /(^version\s*=\s*")[^"]+(")/m],
   ["src-tauri/Cargo.lock", /(name = "klipt"\r?\nversion = ")[^"]+(")/],
@@ -44,8 +39,4 @@ for (const [file, re] of targets) {
 }
 if (failed) process.exit(1);
 
-console.log(`\nNext:`);
-console.log(`  git commit -am "chore: bump version to ${version}"`);
-console.log(`  git push origin main`);
-console.log(`  git tag -a v${version} -m "Klipt ${version}" && git push origin v${version}`);
-console.log(`\nThe Release workflow then builds the Windows installer into a draft release.`);
+console.log(`Review the version changes before committing and creating tag v${version}.`);

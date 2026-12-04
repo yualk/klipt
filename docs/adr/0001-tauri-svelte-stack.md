@@ -1,12 +1,8 @@
-# Tauri + Svelte for a lightweight Windows desktop shell
+# Tauri and Svelte for a lightweight desktop shell
 
-The whole reason Klipt exists is that the alternatives are bloated (ClipChamp) or
-ugly (LosslessCut). We chose **Tauri** (Rust shell + system WebView2) over Electron so
-the shipped app is a few MB with low RAM, not a 100+ MB Chromium bundle — bloat is the
-enemy we're defining ourselves against. For the frontend we chose **Svelte** over React
-because it compiles to plain JS with no framework runtime, keeping the bundle and memory
-footprint minimal while still giving full modern HTML/CSS control over the design.
+Choose Tauri over Electron to use the system webview instead of bundling Chromium.
+Use Svelte for the UI. This trades a heavier development toolchain, including Rust
+and MSVC on Windows, for a smaller desktop shell.
 
-Trade-off accepted: the dev toolchain is heavier (Rust + MSVC C++ Build Tools, a one-time
-multi-GB install) than a Node-only stack. We took the heavier *build* setup to get the
-lighter *shipped* product. Windows-only for now.
+Windows is the current CI and installer target. The repo also has Linux build
+configuration and staging scripts.

@@ -19,7 +19,7 @@ _Avoid_: Segment, selection, range, cut
 **In-point / Out-point**:
 The start and end boundaries of the Region, set by sweeping a drag across the
 Timeline (drag-select) or by dragging the in/out handles individually.
-With lossless trimming these snap to the nearest keyframe.
+Lossless Trim can start at a keyframe before the in-point.
 _Avoid_: Mark in/out, start/end time
 
 **Timeline**:
@@ -32,14 +32,13 @@ The act of producing an output file containing only the Region, by stream-copyin
 _Avoid_: Export, render, cut, save (as verbs for this action)
 
 **Watched folder**:
-The configurable directory (default: the ShadowPlay output location) the app monitors
-to list recent Clips newest-first with thumbnails. A filesystem watcher refreshes the
-library automatically when media lands in it (or in the output folder).
+The folder Klipt monitors for Clips. It defaults to the system Videos folder
+when available. Klipt also monitors a configured output folder.
 
 **Media kind**:
 The classification the library gives every listed file — `video` (opens the trim
 editor), `anim` (GIF/WebP, opens the Viewer), or `audio` (opens the editor in
-audio-only mode). Exports of every kind show back up in the library.
+audio-only mode). Exports in a folder Klipt scans can appear in the library.
 _Avoid_: file type, format (when meaning this three-way split)
 
 **Viewer**:
@@ -56,7 +55,7 @@ editor: nothing is trimmed in the Viewer.
 ## Example dialogue
 
 > **Dev:** When the user drags the out-point past a keyframe, does the Region update live?
-> **User:** Yeah, the handle moves freely while dragging, but on Trim it snaps the
-> in/out to keyframes so the copy stays lossless.
+> **User:** The handle moves freely. Trim may include a little extra footage
+> before the in-point so it can copy the encoded video.
 > **Dev:** And there's only ever one Region per Clip?
 > **User:** Right. One funny moment per recording. If they want two, that's two Trims.

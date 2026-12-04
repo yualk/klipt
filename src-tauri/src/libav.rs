@@ -482,6 +482,138 @@ fn render_filmstrip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, path::PathBuf, process::Command, time::SystemTime};
+
+    struct ScratchDir(PathBuf);
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    type Payloads = Vec<Vec<u8>>;
+
+    fn encoded_streams(path: &Path) -> Vec<(ffmpeg::codec::Id, Payloads)> {
+        let mut input = ffmpeg::format::input(path).expect("open MP4 to inspect encoded packets");
+        let mut streams: Vec<_> = input
+            .streams()
+            .map(|stream| (stream.parameters().id(), Vec::new()))
+            .collect();
+        for item in input.packets() {
+            let (stream, packet) = item.expect("read encoded MP4 packet");
+            streams[stream.index()]
+                .1
+                .push(packet.data().expect("packet payload").to_vec());
+        }
+        streams
+    }
+
+    #[test]
+    fn mp4_trim_copies_video_and_both_audio_tracks_without_overwriting_source() {
+        use ffmpeg::codec::Id::{AAC, H264};
+
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("klipt-trim-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let dir = ScratchDir(dir);
+        let clip = dir.0.join("clip.mp4");
+        let trimmed = dir.0.join("clip_trim.mp4");
+
+        let sidecar = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "binaries/klipt-ffmpeg-{}{}",
+            env!("TAURI_ENV_TARGET_TRIPLE"),
+            std::env::consts::EXE_SUFFIX
+        ));
+        let generated = Command::new(&sidecar)
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x48:rate=8",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=16000",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=16000",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:a",
+                "-t",
+                "3",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-threads:v",
+                "1",
+                "-g",
+                "8",
+                "-sc_threshold",
+                "0",
+                "-bf",
+                "0",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&clip)
+            .output()
+            .unwrap_or_else(|err| panic!("run staged sidecar {}: {err}", sidecar.display()));
+        assert!(
+            generated.status.success(),
+            "generate MP4 fixture: {}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+
+        let original = fs::read(&clip).unwrap();
+        let input = clip.to_str().unwrap();
+        trim_mp4(input, &trimmed, 1.25, 0.5, true).expect("lossless MP4 Trim");
+
+        let source = encoded_streams(&clip);
+        let output = encoded_streams(&trimmed);
+        assert_eq!(
+            output.iter().map(|(codec, _)| *codec).collect::<Vec<_>>(),
+            [H264, AAC, AAC]
+        );
+
+        // At 8 fps with one keyframe per second and no reordered frames, the
+        // 1.25–1.75 s Region copies from the 1 s keyframe up to (not including) 1.75 s.
+        assert!(
+            output[0].1 == source[0].1[8..14],
+            "Trim must preserve exactly the expected encoded video packets"
+        );
+        for (index, ((_, source), (_, output))) in source.iter().zip(&output).enumerate().skip(1) {
+            // Seven complete 1024-sample AAC packets fit inside the requested half-second.
+            assert!(
+                (7..source.len()).contains(&output.len()),
+                "Trim did not keep the Region's audio in stream {index}"
+            );
+            assert!(
+                source
+                    .windows(output.len())
+                    .any(|packets| packets == output),
+                "Trim changed the encoded payloads of audio stream {index}"
+            );
+        }
+
+        assert!(trim_mp4(input, &clip, 1.25, 0.5, true).is_none());
+        assert!(
+            fs::read(&clip).unwrap() == original,
+            "Trim changed the Clip"
+        );
+    }
 
     #[test]
     fn isolated_decode_requires_a_complete_idr_slice() {

@@ -18,8 +18,7 @@ node_modules
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 
-# Advisor / agent artifacts — kept local, never committed.
+# Local planning artifacts.
 /plans/
-/CLAUDE.md
 /.claude/
 /.scratch/
